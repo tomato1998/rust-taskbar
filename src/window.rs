@@ -1,3 +1,4 @@
+use crate::autostart;
 use crate::collectors::CollectorRuntime;
 use crate::config::{AppConfig, BarAnchor, DockMode};
 use crate::engine::DisplayEngine;
@@ -6,12 +7,14 @@ use crate::model::ModuleId;
 use crate::render::BarRenderer;
 use crate::request_relaunch;
 use crate::settings_ui::open_settings_window;
-use crate::taskbar::{apply_dock_mode, compute_placement, probe_taskbar, BarPlacement};
+use crate::taskbar::{
+    apply_bar_position, apply_dock_mode, compute_placement, probe_taskbar, BarPlacement,
+};
 use crate::tray::{
     show_bar_menu, show_tray_menu, TrayIcon, CMD_COMPLETE_ACTIVE_TODO, CMD_EXIT,
     CMD_MARK_WECHAT_READ, CMD_OPEN_SETTINGS, CMD_QUICK_ADD_TODO, CMD_RESTART,
     CMD_SNOOZE_ACTIVE_TODO, CMD_SWITCH_AI, CMD_SWITCH_LYRICS, CMD_SWITCH_STOCK, CMD_SWITCH_TODO,
-    CMD_SWITCH_WECHAT, CMD_TOGGLE_DOCK_MODE, CMD_TOGGLE_PAUSE, WM_TRAYICON,
+    CMD_SWITCH_WECHAT, CMD_TOGGLE_AUTOSTART, CMD_TOGGLE_DOCK_MODE, CMD_TOGGLE_PAUSE, WM_TRAYICON,
 };
 use crate::win_util::{
     activate_window_by_process, get_time_sec, is_alt_down, is_foreground_fullscreen_covering,
@@ -100,16 +103,36 @@ impl TaskbarApp {
             RegisterClassW(&wc);
 
             let title_w = to_wide("RustTaskbar");
+            let geom = probe_taskbar();
+            let tray_hwnd = geom.map_or(ptr::null_mut(), |g| g.tray_hwnd);
+            let want_embed = cfg.bar.dock_mode == DockMode::Embedded && !tray_hwnd.is_null();
+
+            let (ex_style, style, parent_hwnd) = if want_embed {
+                (
+                    WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    windows_sys::Win32::UI::WindowsAndMessaging::WS_CHILD
+                        | WS_VISIBLE
+                        | windows_sys::Win32::UI::WindowsAndMessaging::WS_CLIPSIBLINGS,
+                    tray_hwnd,
+                )
+            } else {
+                (
+                    WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                    WS_POPUP | WS_VISIBLE,
+                    ptr::null_mut(),
+                )
+            };
+
             let hwnd = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                ex_style,
                 cls_w.as_ptr(),
                 title_w.as_ptr(),
-                WS_POPUP | WS_VISIBLE,
+                style,
                 16,
-                1000,
+                4,
                 cfg.bar.width,
                 cfg.bar.height,
-                ptr::null_mut(),
+                parent_hwnd,
                 ptr::null_mut(),
                 hinst,
                 ptr::null(),
@@ -137,9 +160,11 @@ impl TaskbarApp {
             let mut engine = DisplayEngine::new(&cfg);
             engine.sync_snapshots(runtime.hub.snapshot_all());
 
-            let geom = probe_taskbar();
-            let tray_hwnd = geom.map_or(ptr::null_mut(), |g| g.tray_hwnd);
-            let embedded_active = apply_dock_mode(hwnd, tray_hwnd, cfg.bar.dock_mode);
+            let embedded_active = if want_embed {
+                true
+            } else {
+                apply_dock_mode(hwnd, tray_hwnd, cfg.bar.dock_mode)
+            };
             let placement = geom
                 .map(|g| compute_placement(&g, &cfg.bar, embedded_active))
                 .unwrap_or(BarPlacement {
@@ -149,8 +174,10 @@ impl TaskbarApp {
                     screen_y: 1000,
                     width: cfg.bar.width,
                     height: cfg.bar.height,
+                    dpi_scale: 1.0,
                     embedded: false,
                 });
+            apply_bar_position(hwnd, &placement);
 
             let state = Rc::new(RefCell::new(BarState {
                 hwnd,
@@ -212,10 +239,11 @@ unsafe fn paint_bar(st: &mut BarState) {
     }
     let w = st.placement.width.max(120);
     let h = st.placement.height.max(20);
-    st.renderer.render(w, h, &st.cfg, &mut st.engine);
+    st.renderer
+        .render(w, h, st.placement.dpi_scale, &st.cfg, &mut st.engine);
     st.renderer
         .surface
-        .commit_to_window(st.hwnd, st.placement.x, st.placement.y, 255);
+        .commit_to_window(st.hwnd, Some((st.placement.x, st.placement.y)), 255);
 }
 
 unsafe fn sync_anim_timer(st: &mut BarState) {
@@ -262,7 +290,16 @@ unsafe fn refresh_taskbar_geometry(st: &mut BarState, force_reattach: bool) {
         ShowWindow(st.hwnd, SW_SHOWNOACTIVATE);
     }
 
-    if !st.embedded_active && st.visible {
+    let new_pl = compute_placement(&geom, &st.cfg.bar, st.embedded_active);
+    let moved = new_pl != st.placement;
+    if moved || force_reattach {
+        st.placement = new_pl;
+        apply_bar_position(st.hwnd, &st.placement);
+        paint_bar(st);
+    } else if st.embedded_active && st.visible {
+        // Keep embedded child above ReBarWindow32 inside Shell_TrayWnd
+        apply_bar_position(st.hwnd, &st.placement);
+    } else if !st.embedded_active && st.visible {
         SetWindowPos(
             st.hwnd,
             HWND_TOPMOST,
@@ -272,12 +309,6 @@ unsafe fn refresh_taskbar_geometry(st: &mut BarState, force_reattach: bool) {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
-    }
-
-    let new_pl = compute_placement(&geom, &st.cfg.bar, st.embedded_active);
-    if new_pl != st.placement {
-        st.placement = new_pl;
-        paint_bar(st);
     }
 }
 
@@ -375,6 +406,10 @@ unsafe fn handle_menu_cmd(state_rc: &Rc<RefCell<BarState>>, cmd: u32) {
             let _ = st.cfg.save_to_path(&st.cfg_path);
             refresh_taskbar_geometry(&mut st, true);
             paint_bar(&mut st);
+        }
+        CMD_TOGGLE_AUTOSTART => {
+            let cur = autostart::is_autostart_enabled();
+            let _ = autostart::set_autostart(!cur);
         }
         CMD_QUICK_ADD_TODO => {
             open_settings(state_rc, 5);
@@ -508,13 +543,15 @@ unsafe extern "system" fn bar_wnd_proc(
             if wparam == TIMER_MAINT {
                 refresh_taskbar_geometry(&mut st, false);
                 let cfg_clone = st.cfg.clone();
-                if st.engine.tick(dt.max(0.2), &cfg_clone) {
+                let s = st.placement.dpi_scale;
+                if st.engine.tick_scaled(dt.max(0.2), s, &cfg_clone) {
                     paint_bar(&mut st);
                 }
                 sync_anim_timer(&mut st);
             } else if wparam == TIMER_ANIM {
                 let cfg_clone = st.cfg.clone();
-                if st.engine.tick(dt, &cfg_clone) {
+                let s = st.placement.dpi_scale;
+                if st.engine.tick_scaled(dt, s, &cfg_clone) {
                     paint_bar(&mut st);
                 }
                 sync_anim_timer(&mut st);
@@ -539,14 +576,15 @@ unsafe extern "system" fn bar_wnd_proc(
             if st.drag_kind != DragKind::None {
                 let mut pt = POINT { x: 0, y: 0 };
                 GetCursorPos(&mut pt);
-                let dx = pt.x - st.drag_start_cursor_x;
+                let s = st.placement.dpi_scale.max(0.75);
+                let dx_dip = ((pt.x - st.drag_start_cursor_x) as f32 / s).round() as i32;
                 match st.drag_kind {
                     DragKind::MoveBar => {
                         st.cfg.bar.anchor = BarAnchor::Custom;
-                        st.cfg.bar.offset_x = (st.drag_start_offset_x + dx).max(0);
+                        st.cfg.bar.offset_x = (st.drag_start_offset_x + dx_dip).max(0);
                     }
                     DragKind::ResizeRight => {
-                        st.cfg.bar.width = (st.drag_start_width + dx).clamp(160, 1200);
+                        st.cfg.bar.width = (st.drag_start_width + dx_dip).clamp(160, 1200);
                     }
                     DragKind::None => {}
                 }
@@ -580,16 +618,19 @@ unsafe extern "system" fn bar_wnd_proc(
             let mut st = state_rc.borrow_mut();
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
+            let s = st.placement.dpi_scale.max(0.75);
             let local_x = pt.x - st.placement.screen_x;
-            if st.cfg.bar.allow_drag && local_x >= st.placement.width - 7 {
+            let edge_px = (8.0 * s) as i32;
+            if st.cfg.bar.allow_drag && local_x >= st.placement.width - edge_px {
                 st.drag_kind = DragKind::ResizeRight;
                 st.drag_start_cursor_x = pt.x;
-                st.drag_start_width = st.placement.width;
+                st.drag_start_width = (st.placement.width as f32 / s).round() as i32;
                 SetCapture(hwnd);
             } else if st.cfg.bar.allow_drag && is_alt_down() {
                 st.drag_kind = DragKind::MoveBar;
                 st.drag_start_cursor_x = pt.x;
-                st.drag_start_offset_x = st.placement.screen_x - probe_taskbar().map_or(0, |g| g.tray_rect.left);
+                let cur_px = st.placement.screen_x - probe_taskbar().map_or(0, |g| g.tray_rect.left);
+                st.drag_start_offset_x = (cur_px as f32 / s).round() as i32;
                 SetCapture(hwnd);
             }
             0
@@ -644,7 +685,15 @@ unsafe extern "system" fn bar_wnd_proc(
                     st.runtime.wechat_store.unread_count() > 0,
                 )
             };
-            let cmd = show_bar_menu(hwnd, active_mod, paused, dock_mode, has_todo, has_wx);
+            let cmd = show_bar_menu(
+                hwnd,
+                active_mod,
+                paused,
+                dock_mode,
+                autostart::is_autostart_enabled(),
+                has_todo,
+                has_wx,
+            );
             handle_menu_cmd(&state_rc, cmd);
             0
         }
@@ -652,7 +701,7 @@ unsafe extern "system" fn bar_wnd_proc(
             let ev = (lparam & 0xFFFF) as u32;
             if ev == WM_RBUTTONUP {
                 let paused = state_rc.borrow().engine.manual_paused;
-                let cmd = show_tray_menu(hwnd, paused);
+                let cmd = show_tray_menu(hwnd, paused, autostart::is_autostart_enabled());
                 handle_menu_cmd(&state_rc, cmd);
             } else if ev == WM_LBUTTONUP {
                 open_settings(&state_rc, 0);

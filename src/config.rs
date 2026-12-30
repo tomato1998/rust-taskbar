@@ -73,6 +73,7 @@ pub enum PrivacyMode {
 #[serde(rename_all = "snake_case")]
 pub enum ThemeMode {
     #[default]
+    Auto,
     Dark,
     Light,
 }
@@ -100,8 +101,8 @@ impl Default for BarConfig {
             dock_mode: DockMode::Embedded,
             anchor: BarAnchor::LeftAuto,
             offset_x: 10,
-            width: 380,
-            height: 32,
+            width: 360,
+            height: 36,
             layout_mode: LayoutMode::Carousel,
             slot_count: 2,
             pinned_slot0: Some(ModuleId::Lyrics),
@@ -130,15 +131,15 @@ pub struct AppearanceConfig {
 impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
-            theme: ThemeMode::Dark,
+            theme: ThemeMode::Auto,
             font_family: "Microsoft YaHei UI".to_string(),
             font_size: 13.0,
-            bg_opacity: 150,
+            bg_opacity: 0,
             corner_radius: 8.0,
             show_module_badge: true,
             bg_color: "#1B1E28".to_string(),
             border_color: "#3A4256".to_string(),
-            accent_color: "#4CC2FF".to_string(),
+            accent_color: "#0078D4".to_string(),
         }
     }
 }

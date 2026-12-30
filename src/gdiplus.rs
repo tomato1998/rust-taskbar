@@ -22,7 +22,7 @@ pub type GpStringFormat = c_void;
 
 pub const SMOOTHING_MODE_HIGH_QUALITY: i32 = 4;
 pub const PIXEL_OFFSET_MODE_HIGH_QUALITY: i32 = 2;
-pub const TEXT_RENDERING_HINT_ANTI_ALIAS_GRID_FIT: i32 = 3;
+pub const TEXT_RENDERING_HINT_ANTI_ALIAS: i32 = 4;
 pub const UNIT_PIXEL: i32 = 2;
 pub const STRING_ALIGNMENT_NEAR: i32 = 0;
 pub const STRING_ALIGNMENT_CENTER: i32 = 1;
@@ -307,13 +307,19 @@ impl LayeredSurface {
         self.bits
     }
 
-    /// Commits surface to an `WS_EX_LAYERED` window. For child layered windows, `pos` is
-    /// client-relative to parent; for popup windows, `pos` is in screen coordinates.
-    pub fn commit_to_window(&self, hwnd: HWND, x: i32, y: i32, master_alpha: u8) {
+    /// Commits surface to an `WS_EX_LAYERED` window.
+    /// - For `WS_CHILD` windows embedded inside `Shell_TrayWnd`, pass `pos = None` so
+    ///   `SetWindowPos` owns the parent-client position cleanly.
+    /// - For `WS_POPUP` overlay windows, pass `pos = Some((screen_x, screen_y))`.
+    pub fn commit_to_window(&self, hwnd: HWND, pos: Option<(i32, i32)>, master_alpha: u8) {
         if self.hdc.is_null() || self.width <= 0 || self.height <= 0 {
             return;
         }
-        let dst = POINT { x, y };
+        let dst = pos.map(|(x, y)| POINT { x, y });
+        let dst_ptr = match dst {
+            Some(ref p) => p as *const POINT,
+            None => ptr::null(),
+        };
         let src = POINT { x: 0, y: 0 };
         let size = SIZE {
             cx: self.width,
@@ -329,7 +335,7 @@ impl LayeredSurface {
             UpdateLayeredWindow(
                 hwnd,
                 ptr::null_mut(),
-                &dst,
+                dst_ptr,
                 &size,
                 self.hdc,
                 &src,

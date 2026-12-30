@@ -8,7 +8,7 @@ use crate::config::{
 };
 use crate::model::ModuleId;
 use crate::tray::{pick_export_toml, pick_import_toml};
-use crate::win_util::{apply_rounded_window_corners, from_wide, to_wide};
+use crate::win_util::{apply_rounded_window_corners, dpi_scale_for_hwnd, from_wide, to_wide};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
@@ -150,6 +150,7 @@ struct SettingsState {
     font_bold: HFONT,
     bg_brush: HBRUSH,
     sidebar_brush: HBRUSH,
+    dpi_scale: f32,
 }
 
 impl Drop for SettingsState {
@@ -214,11 +215,23 @@ pub fn open_settings_window(
         if hwnd.is_null() {
             return ptr::null_mut();
         }
+        let s = dpi_scale_for_hwnd(hwnd).clamp(0.75, 3.0);
+        let win_w = (760.0 * s).round() as i32;
+        let win_h = (560.0 * s).round() as i32;
+        windows_sys::Win32::UI::WindowsAndMessaging::SetWindowPos(
+            hwnd,
+            ptr::null_mut(),
+            (180.0 * s).round() as i32,
+            (100.0 * s).round() as i32,
+            win_w,
+            win_h,
+            windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
+        );
         apply_rounded_window_corners(hwnd);
 
         let font_name = to_wide("Microsoft YaHei UI");
         let font_ui = CreateFontW(
-            -13,
+            -(14.0 * s).round() as i32,
             0,
             0,
             0,
@@ -234,7 +247,7 @@ pub fn open_settings_window(
             font_name.as_ptr(),
         );
         let font_bold = CreateFontW(
-            -14,
+            -(15.0 * s).round() as i32,
             0,
             0,
             0,
@@ -272,6 +285,7 @@ pub fn open_settings_window(
             font_bold,
             bg_brush,
             sidebar_brush,
+            dpi_scale: s,
         });
 
         let ptr_state = Box::into_raw(state);
@@ -363,21 +377,22 @@ unsafe fn build_tab0_general(st: &mut SettingsState, hinst: HINSTANCE) {
     c.push(create_edit(st.hwnd, hinst, ID_T0_SLOTS, &st.cfg.bar.slot_count.to_string(), x + 342, 126, 50, 24, st.font_ui));
 
     c.push(create_label(st.hwnd, hinst, "主题配色:", x, 168, 75, 22, st.font_ui));
-    let cb_theme = create_combo(st.hwnd, hinst, ID_T0_THEME, x + 78, 164, 110, 100, st.font_ui);
-    combo_add_items(cb_theme, &["深色任务栏", "浅色任务栏"]);
+    let cb_theme = create_combo(st.hwnd, hinst, ID_T0_THEME, x + 78, 164, 130, 120, st.font_ui);
+    combo_add_items(cb_theme, &["跟随任务栏 (自动)", "深色任务栏", "浅色任务栏"]);
     combo_set_sel(
         cb_theme,
         match st.cfg.appearance.theme {
-            ThemeMode::Dark => 0,
-            ThemeMode::Light => 1,
+            ThemeMode::Auto => 0,
+            ThemeMode::Dark => 1,
+            ThemeMode::Light => 2,
         },
     );
     c.push(cb_theme);
 
-    c.push(create_label(st.hwnd, hinst, "字号:", x + 205, 168, 42, 22, st.font_ui));
-    c.push(create_edit(st.hwnd, hinst, ID_T0_FONT_SIZE, &format!("{:.0}", st.cfg.appearance.font_size), x + 248, 164, 50, 24, st.font_ui));
-    c.push(create_label(st.hwnd, hinst, "背景透明度(0-255):", x + 312, 168, 130, 22, st.font_ui));
-    c.push(create_edit(st.hwnd, hinst, ID_T0_BG_ALPHA, &st.cfg.appearance.bg_opacity.to_string(), x + 445, 164, 55, 24, st.font_ui));
+    c.push(create_label(st.hwnd, hinst, "字号:", x + 216, 168, 40, 22, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T0_FONT_SIZE, &format!("{:.0}", st.cfg.appearance.font_size), x + 258, 164, 46, 24, st.font_ui));
+    c.push(create_label(st.hwnd, hinst, "背景透明度(0=无背景):", x + 312, 168, 148, 22, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T0_BG_ALPHA, &st.cfg.appearance.bg_opacity.to_string(), x + 462, 164, 52, 24, st.font_ui));
 
     c.push(create_checkbox(st.hwnd, hinst, ID_T0_SHOW_BADGE, "显示彩色模块徽章标签", x, 208, 220, 24, st.cfg.appearance.show_module_badge, st.font_ui));
     c.push(create_checkbox(st.hwnd, hinst, ID_T0_PAUSE_HOVER, "鼠标悬停时暂停轮播与滚动", x + 240, 208, 240, 24, st.cfg.bar.pause_on_hover, st.font_ui));
@@ -423,15 +438,16 @@ unsafe fn build_tab1_modules(st: &mut SettingsState, hinst: HINSTANCE) {
     c.push(create_edit(st.hwnd, hinst, ID_T1_TRANS_MS, &st.cfg.scroll.transition_ms.to_string(), x + 435, 50, 60, 24, st.font_ui));
 
     // Left: ordered module list
+    let s = st.dpi_scale;
     let lb = CreateWindowExW(
         WS_EX_CLIENTEDGE,
         to_wide("LISTBOX").as_ptr(),
         ptr::null(),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY as u32,
-        x,
-        88,
-        215,
-        270,
+        sc(x, s),
+        sc(88, s),
+        sc(215, s),
+        sc(270, s),
         st.hwnd,
         ID_T1_MOD_LIST as _,
         hinst,
@@ -544,15 +560,16 @@ unsafe fn build_tab3_ai(st: &mut SettingsState, hinst: HINSTANCE) {
         "PowerShell Hook 示例:\r\nInvoke-RestMethod -Method Post -Uri http://127.0.0.1:{}/api/ai/status `\r\n  -ContentType 'application/json; charset=utf-8' `\r\n  -Body '{{\"tool\":\"cursor\",\"task\":\"重构模块\",\"step\":\"运行 cargo test\",\"status\":\"running\",\"progress\":75}}'",
         st.cfg.local_api.port
     );
+    let s = st.dpi_scale;
     let ro_edit = CreateWindowExW(
         WS_EX_CLIENTEDGE,
         to_wide("EDIT").as_ptr(),
         to_wide(&sample).as_ptr(),
         WS_CHILD | WS_VISIBLE | ES_MULTILINE as u32 | ES_READONLY as u32 | WS_VSCROLL,
-        x,
-        294,
-        535,
-        110,
+        sc(x, s),
+        sc(294, s),
+        sc(535, s),
+        sc(110, s),
         st.hwnd,
         0 as _,
         hinst,
@@ -618,15 +635,16 @@ unsafe fn build_tab5_todo(st: &mut SettingsState, hinst: HINSTANCE) {
     c.push(create_label(st.hwnd, hinst, "待办事项与定时提醒管理", x, 18, 280, 24, st.font_bold));
     c.push(create_checkbox(st.hwnd, hinst, ID_T5_TODO_SOUND, "到点提醒时播放提示音", x + 320, 18, 200, 22, st.cfg.modules.todo.play_sound_on_due, st.font_ui));
 
+    let s = st.dpi_scale;
     let lb = CreateWindowExW(
         WS_EX_CLIENTEDGE,
         to_wide("LISTBOX").as_ptr(),
         ptr::null(),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY as u32,
-        x,
-        50,
-        535,
-        215,
+        sc(x, s),
+        sc(50, s),
+        sc(535, s),
+        sc(215, s),
         st.hwnd,
         ID_T5_TODO_LIST as _,
         hinst,
@@ -816,7 +834,7 @@ unsafe extern "system" fn settings_wnd_proc(
             let side_rc = RECT {
                 left: 0,
                 top: 0,
-                right: 164,
+                right: sc(164, st.dpi_scale),
                 bottom: rc.bottom,
             };
             FillRect(hdc, &side_rc, st.sidebar_brush);
@@ -886,8 +904,9 @@ unsafe fn handle_command(st: &mut SettingsState, id: usize, code: u16) {
                 .map(|h| combo_get_sel(h))
                 .unwrap_or(0)
             {
-                1 => ThemeMode::Light,
-                _ => ThemeMode::Dark,
+                1 => ThemeMode::Dark,
+                2 => ThemeMode::Light,
+                _ => ThemeMode::Auto,
             };
             st.cfg.appearance.font_size = get_edit_f32(st, 0, ID_T0_FONT_SIZE, 13.0);
             st.cfg.appearance.bg_opacity = get_edit_u32(st, 0, ID_T0_BG_ALPHA, 150).min(255) as u8;
@@ -1136,6 +1155,11 @@ unsafe fn find_ctrl(st: &SettingsState, tab: usize, id: usize) -> Option<HWND> {
     None
 }
 
+#[inline]
+fn sc(dip: i32, scale: f32) -> i32 {
+    (dip as f32 * scale).round() as i32
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn create_label(
     parent: HWND,
@@ -1147,15 +1171,16 @@ unsafe fn create_label(
     h: i32,
     font: HFONT,
 ) -> HWND {
+    let s = dpi_scale_for_hwnd(parent);
     let hw = CreateWindowExW(
         0,
         to_wide("STATIC").as_ptr(),
         to_wide(text).as_ptr(),
         WS_CHILD | WS_VISIBLE,
-        x,
-        y,
-        w,
-        h,
+        sc(x, s),
+        sc(y, s),
+        sc(w, s),
+        sc(h, s),
         parent,
         0 as _,
         hinst,
@@ -1177,15 +1202,16 @@ unsafe fn create_button(
     h: i32,
     font: HFONT,
 ) -> HWND {
+    let s = dpi_scale_for_hwnd(parent);
     let hw = CreateWindowExW(
         0,
         to_wide("BUTTON").as_ptr(),
         to_wide(text).as_ptr(),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
-        x,
-        y,
-        w,
-        h,
+        sc(x, s),
+        sc(y, s),
+        sc(w, s),
+        sc(h, s),
         parent,
         id as _,
         hinst,
@@ -1208,15 +1234,16 @@ unsafe fn create_checkbox(
     checked: bool,
     font: HFONT,
 ) -> HWND {
+    let s = dpi_scale_for_hwnd(parent);
     let hw = CreateWindowExW(
         0,
         to_wide("BUTTON").as_ptr(),
         to_wide(text).as_ptr(),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-        x,
-        y,
-        w,
-        h,
+        sc(x, s),
+        sc(y, s),
+        sc(w, s),
+        sc(h, s),
         parent,
         id as _,
         hinst,
@@ -1239,15 +1266,16 @@ unsafe fn create_edit(
     h: i32,
     font: HFONT,
 ) -> HWND {
+    let s = dpi_scale_for_hwnd(parent);
     let hw = CreateWindowExW(
         WS_EX_CLIENTEDGE,
         to_wide("EDIT").as_ptr(),
         to_wide(text).as_ptr(),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
-        x,
-        y,
-        w,
-        h,
+        sc(x, s),
+        sc(y, s),
+        sc(w, s),
+        sc(h, s),
         parent,
         id as _,
         hinst,
@@ -1268,15 +1296,16 @@ unsafe fn create_combo(
     h: i32,
     font: HFONT,
 ) -> HWND {
+    let s = dpi_scale_for_hwnd(parent);
     let hw = CreateWindowExW(
         0,
         to_wide("COMBOBOX").as_ptr(),
         ptr::null(),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST as u32,
-        x,
-        y,
-        w,
-        h,
+        sc(x, s),
+        sc(y, s),
+        sc(w, s),
+        sc(h, s),
         parent,
         id as _,
         hinst,

@@ -31,6 +31,7 @@ pub const CMD_QUICK_ADD_TODO: u32 = 1022;
 pub const CMD_COMPLETE_ACTIVE_TODO: u32 = 1023;
 pub const CMD_SNOOZE_ACTIVE_TODO: u32 = 1024;
 pub const CMD_MARK_WECHAT_READ: u32 = 1025;
+pub const CMD_TOGGLE_AUTOSTART: u32 = 1026;
 
 pub const CMD_OPEN_SETTINGS: u32 = 2000;
 pub const CMD_RESTART: u32 = 2098;
@@ -88,6 +89,7 @@ pub fn show_bar_menu(
     active_module: ModuleId,
     paused: bool,
     dock_mode: DockMode,
+    autostart_on: bool,
     has_active_todo: bool,
     has_unread_wechat: bool,
 ) -> u32 {
@@ -160,6 +162,7 @@ pub fn show_bar_menu(
             },
             false,
         );
+        append_item(hmenu, CMD_TOGGLE_AUTOSTART, "开机自动启动", autostart_on);
 
         AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
         append_item(hmenu, CMD_OPEN_SETTINGS, "打开设置中心 (&S)", false);
@@ -170,7 +173,7 @@ pub fn show_bar_menu(
     }
 }
 
-pub fn show_tray_menu(hwnd: HWND, paused: bool) -> u32 {
+pub fn show_tray_menu(hwnd: HWND, paused: bool, autostart_on: bool) -> u32 {
     unsafe {
         let hmenu = CreatePopupMenu();
         if hmenu.is_null() {
@@ -184,6 +187,7 @@ pub fn show_tray_menu(hwnd: HWND, paused: bool) -> u32 {
             if paused { "继续轮播 (&P)" } else { "暂停轮播 (&P)" },
             paused,
         );
+        append_item(hmenu, CMD_TOGGLE_AUTOSTART, "开机自动启动 (&A)", autostart_on);
         AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
         append_item(hmenu, CMD_RESTART, "重新启动 (&R)", false);
         append_item(hmenu, CMD_EXIT, "退出 (&X)", false);

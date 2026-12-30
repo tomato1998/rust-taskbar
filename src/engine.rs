@@ -271,8 +271,14 @@ impl DisplayEngine {
 
     /// Advances timers, transitions, carousel switching, and marquee offsets by `dt` seconds.
     /// Returns `true` if the UI needs to repaint on this tick.
+    #[cfg(test)]
     pub fn tick(&mut self, dt: f64, cfg: &AppConfig) -> bool {
+        self.tick_scaled(dt, 1.0, cfg)
+    }
+
+    pub fn tick_scaled(&mut self, dt: f64, dpi_scale: f32, cfg: &AppConfig) -> bool {
         let dt = dt.clamp(0.0, 0.25);
+        let s = dpi_scale.clamp(0.75, 4.0);
         self.clock_sec += dt;
         let paused = self.manual_paused || (self.hovered && cfg.bar.pause_on_hover);
         let mut dirty = false;
@@ -283,11 +289,11 @@ impl DisplayEngine {
             if !paused {
                 intr.remaining_sec -= dt;
                 let pb = cfg.playback(intr.event.module);
-                if pb.marquee_enabled && intr.last_content_width > intr.last_viewport_width + 2.0 {
+                if pb.marquee_enabled && intr.last_content_width > intr.last_viewport_width + 2.0 * s {
                     advance_marquee(
                         dt,
                         intr.last_content_width - intr.last_viewport_width,
-                        pb.marquee_speed_px_s,
+                        pb.marquee_speed_px_s * s,
                         pb.marquee_pause_ms as f64 / 1000.0,
                         false,
                         &mut intr.marquee_offset_px,
@@ -357,18 +363,18 @@ impl DisplayEngine {
             let is_continuous = pb.scroll_style == ScrollStyle::ContinuousTicker;
             let should_scroll = pb.marquee_enabled
                 && pb.scroll_style != ScrollStyle::StaticEllipsis
-                && (is_continuous && slot.last_content_width > 20.0
-                    || slot.last_content_width > slot.last_viewport_width + 2.0);
+                && (is_continuous && slot.last_content_width > 20.0 * s
+                    || slot.last_content_width > slot.last_viewport_width + 2.0 * s);
             if should_scroll {
                 let overflow = if is_continuous {
-                    slot.last_content_width + 36.0
+                    slot.last_content_width + 36.0 * s
                 } else {
                     (slot.last_content_width - slot.last_viewport_width).max(0.0)
                 };
                 if advance_marquee(
                     dt,
                     overflow,
-                    pb.marquee_speed_px_s,
+                    pb.marquee_speed_px_s * s,
                     pb.marquee_pause_ms as f64 / 1000.0,
                     is_continuous,
                     &mut slot.marquee_offset_px,

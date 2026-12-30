@@ -3,10 +3,14 @@ use std::ptr;
 use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::ProcessStatus::K32GetModuleBaseNameW;
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, SetProcessWorkingSetSize, PROCESS_QUERY_INFORMATION,
     PROCESS_VM_READ,
 };
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, keybd_event, KEYEVENTF_KEYUP, VK_MEDIA_PLAY_PAUSE, VK_MENU,
 };
@@ -93,6 +97,47 @@ pub fn play_notification_chime() {
     unsafe {
         MessageBeep(MB_ICONASTERISK);
     }
+}
+
+pub fn get_dpi_for_hwnd(hwnd: HWND) -> u32 {
+    if !hwnd.is_null() {
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        if dpi >= 72 {
+            return dpi;
+        }
+    }
+    96
+}
+
+pub fn dpi_scale_for_hwnd(hwnd: HWND) -> f32 {
+    get_dpi_for_hwnd(hwnd) as f32 / 96.0
+}
+
+/// Returns `true` if Windows 10/11 taskbar uses Light Theme (`SystemUsesLightTheme == 1`).
+pub fn is_taskbar_light_theme() -> bool {
+    let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let value_name = to_wide("SystemUsesLightTheme");
+    let mut hkey: HKEY = ptr::null_mut();
+    let status =
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if status != 0 {
+        return false;
+    }
+    let mut val = 0u32;
+    let mut val_size = std::mem::size_of::<u32>() as u32;
+    let mut val_type = 0u32;
+    let rc = unsafe {
+        RegQueryValueExW(
+            hkey,
+            value_name.as_ptr(),
+            ptr::null(),
+            &mut val_type,
+            &mut val as *mut u32 as *mut u8,
+            &mut val_size,
+        )
+    };
+    unsafe { RegCloseKey(hkey) };
+    rc == 0 && val == 1
 }
 
 pub fn trim_working_set() {
