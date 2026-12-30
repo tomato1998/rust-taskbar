@@ -1,0 +1,490 @@
+use crate::config::AppConfig;
+use crate::http_client::{http_get_utf8, url_encode};
+use crate::model::{DisplayItem, ModuleId, ModuleSnapshot, StateHub, TextSpan};
+use crate::smtc;
+use crate::win_util::{enumerate_titled_windows, get_tick_ms};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LyricLine {
+    pub time_ms: i64,
+    pub text: String,
+    pub translation: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedLyrics {
+    pub song_id: u64,
+    pub lines: Vec<LyricLine>,
+}
+
+#[derive(Debug, Clone)]
+struct MediaState {
+    title: String,
+    artist: String,
+    is_playing: bool,
+    position_ms: i64,
+    sampled_at: Instant,
+    is_netease: bool,
+}
+
+pub fn spawn_lyrics_collector(
+    cfg: Arc<RwLock<AppConfig>>,
+    hub: Arc<StateHub>,
+    cache_dir: PathBuf,
+    stop: Arc<AtomicBool>,
+    on_updated: Arc<dyn Fn() + Send + Sync>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let _ = fs::create_dir_all(&cache_dir);
+        let mut last_track_key = String::new();
+        let mut current_lines: Vec<LyricLine> = Vec::new();
+        let mut last_emitted_text = String::new();
+        let mut last_smtc_poll = Instant::now() - Duration::from_secs(10);
+        let mut cached_media: Option<MediaState> = None;
+        let mut local_play_pos_ms: i64 = 0;
+        let mut last_loop_instant = Instant::now();
+
+        smtc::init_thread_winrt();
+
+        while !stop.load(Ordering::Relaxed) {
+            let loop_dt_ms = last_loop_instant.elapsed().as_millis() as i64;
+            last_loop_instant = Instant::now();
+
+            let (enabled, show_trans, offset_ms, prefer_netease_only) = {
+                let c = cfg.read().ok();
+                c.map(|g| {
+                    (
+                        g.modules.lyrics.playback.enabled,
+                        g.modules.lyrics.show_translation,
+                        g.modules.lyrics.lyric_offset_ms,
+                        g.modules.lyrics.prefer_netease_only,
+                    )
+                })
+                .unwrap_or((true, true, 0, false))
+            };
+
+            if !enabled {
+                std::thread::sleep(Duration::from_millis(800));
+                continue;
+            }
+
+            // Poll SMTC / NetEase window every ~800ms
+            if last_smtc_poll.elapsed() >= Duration::from_millis(800) {
+                last_smtc_poll = Instant::now();
+                cached_media = poll_media_state(prefer_netease_only);
+            }
+
+            if let Some(ref media) = cached_media {
+                if !media.is_playing {
+                    if !last_emitted_text.is_empty() {
+                        last_emitted_text.clear();
+                        hub.update_snapshot(ModuleSnapshot::empty(ModuleId::Lyrics));
+                        on_updated();
+                    }
+                    std::thread::sleep(Duration::from_millis(450));
+                    continue;
+                }
+
+                let track_key = format!("{}||{}", media.title, media.artist);
+                if track_key != last_track_key {
+                    last_track_key = track_key;
+                    local_play_pos_ms = media.position_ms;
+                    current_lines = resolve_lyrics_for_track(&media.title, &media.artist, &cache_dir);
+                }
+
+                // Some players (including NetEase Cloud Music) report Position=0ms on SMTC.
+                // When SMTC provides a non-zero position, sync directly; otherwise advance a local clock.
+                let pos_ms = if media.position_ms > 0 {
+                    let elapsed = media.sampled_at.elapsed().as_millis() as i64;
+                    local_play_pos_ms = media.position_ms + elapsed;
+                    (local_play_pos_ms + offset_ms).max(0)
+                } else {
+                    local_play_pos_ms += loop_dt_ms.clamp(0, 1000);
+                    (local_play_pos_ms + offset_ms).max(0)
+                };
+
+                let (display_line, trans_line) = if let Some(line) = find_active_lyric(&current_lines, pos_ms) {
+                    (line.text.clone(), if show_trans { line.translation.clone() } else { None })
+                } else {
+                    let fallback = if media.artist.is_empty() {
+                        media.title.clone()
+                    } else {
+                        format!("{} - {}", media.title, media.artist)
+                    };
+                    (fallback, None)
+                };
+
+                let sig = format!("{}|{}", display_line, trans_line.as_deref().unwrap_or(""));
+                if sig != last_emitted_text {
+                    last_emitted_text = sig;
+                    let mut spans = vec![TextSpan::primary(display_line)];
+                    if let Some(tr) = trans_line {
+                        if !tr.trim().is_empty() {
+                            spans.push(TextSpan::secondary(format!("  ·  {}", tr.trim())));
+                        }
+                    }
+                    let snap = ModuleSnapshot {
+                        module: ModuleId::Lyrics,
+                        badge: if media.is_netease {
+                            "♪ 网易云".to_string()
+                        } else {
+                            "♪ 歌词".to_string()
+                        },
+                        badge_color: ModuleId::Lyrics.default_badge_color(),
+                        items: vec![DisplayItem {
+                            id: "lyric".to_string(),
+                            spans,
+                            click_process: Some("cloudmusic".to_string()),
+                            alert: false,
+                        }],
+                        has_active_work: true,
+                        unread_count: 0,
+                        updated_at_ms: get_tick_ms(),
+                    };
+                    hub.update_snapshot(snap);
+                    on_updated();
+                }
+
+                std::thread::sleep(Duration::from_millis(220));
+            } else {
+                if !last_emitted_text.is_empty() {
+                    last_emitted_text.clear();
+                    hub.update_snapshot(ModuleSnapshot::empty(ModuleId::Lyrics));
+                    on_updated();
+                }
+                std::thread::sleep(Duration::from_millis(900));
+            }
+        }
+    })
+}
+
+fn poll_media_state(prefer_netease_only: bool) -> Option<MediaState> {
+    if let Some(smtc) = poll_smtc_session(prefer_netease_only) {
+        return Some(smtc);
+    }
+    // Fallback: inspect NetEase Cloud Music main window title ("Song - Artist")
+    for win in enumerate_titled_windows() {
+        if win.process_name.eq_ignore_ascii_case("cloudmusic") {
+            let t = win.title.trim();
+            if !t.is_empty() && t != "网易云音乐" && t != "CloudMusic" {
+                let (title, artist) = split_song_artist(t);
+                return Some(MediaState {
+                    title,
+                    artist,
+                    is_playing: true,
+                    position_ms: 0,
+                    sampled_at: Instant::now(),
+                    is_netease: true,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn poll_smtc_session(prefer_netease_only: bool) -> Option<MediaState> {
+    let sessions = smtc::poll_smtc_sessions();
+    if sessions.is_empty() {
+        return None;
+    }
+
+    let mut chosen: Option<smtc::SmtcSessionSnapshot> = None;
+    let mut chosen_is_netease = false;
+    for s in sessions {
+        let low = s.app_id.to_ascii_lowercase();
+        let is_netease = low.contains("cloudmusic") || low.contains("netease");
+        if is_netease {
+            chosen = Some(s);
+            chosen_is_netease = true;
+            break;
+        }
+        if !prefer_netease_only && s.is_playing && chosen.is_none() {
+            chosen = Some(s);
+        }
+    }
+
+    let s = chosen?;
+    if s.title.is_empty() {
+        return None;
+    }
+
+    Some(MediaState {
+        title: s.title,
+        artist: s.artist,
+        is_playing: s.is_playing,
+        position_ms: s.position_ms,
+        sampled_at: Instant::now(),
+        is_netease: chosen_is_netease,
+    })
+}
+
+fn split_song_artist(title: &str) -> (String, String) {
+    if let Some((song, artist)) = title.rsplit_once(" - ") {
+        (song.trim().to_string(), artist.trim().to_string())
+    } else {
+        (title.trim().to_string(), String::new())
+    }
+}
+
+fn resolve_lyrics_for_track(title: &str, artist: &str, cache_dir: &Path) -> Vec<LyricLine> {
+    let song_id = lookup_netease_local_song_id(title, artist)
+        .or_else(|| search_netease_song_id(title, artist));
+
+    let Some(id) = song_id else {
+        return Vec::new();
+    };
+
+    let cache_file = cache_dir.join(format!("{id}.json"));
+    if let Ok(raw) = fs::read_to_string(&cache_file) {
+        if let Ok(cached) = serde_json::from_str::<CachedLyrics>(&raw) {
+            if !cached.lines.is_empty() {
+                return cached.lines;
+            }
+        }
+    }
+
+    let lines = fetch_netease_lyrics(id);
+    if !lines.is_empty() {
+        let cached = CachedLyrics {
+            song_id: id,
+            lines: lines.clone(),
+        };
+        if let Ok(txt) = serde_json::to_string(&cached) {
+            let _ = fs::write(&cache_file, txt);
+        }
+    }
+    lines
+}
+
+/// Scans NetEase Cloud Music local `playingList` and `history` JSON files to map `(title, artist)`
+/// to exact NetEase `track.id` offline with zero search latency.
+fn lookup_netease_local_song_id(title: &str, artist: &str) -> Option<u64> {
+    let local_app = std::env::var("LOCALAPPDATA").ok()?;
+    let base = PathBuf::from(local_app)
+        .join("Netease")
+        .join("CloudMusic")
+        .join("webdata")
+        .join("file");
+
+    let norm_title = title.trim().to_ascii_lowercase();
+    let norm_artist = artist.trim().to_ascii_lowercase();
+
+    for fname in ["playingList", "history"] {
+        let p = base.join(fname);
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+
+        let items = if let Some(arr) = val.get("list").and_then(|v| v.as_array()) {
+            arr
+        } else if let Some(arr) = val.as_array() {
+            arr
+        } else {
+            continue;
+        };
+
+        let mut fallback_id = None;
+        for entry in items {
+            let track = entry.get("track").unwrap_or(entry);
+            let name = track
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if name.is_empty() || name != norm_title {
+                continue;
+            }
+            let id = track
+                .get("id")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
+            let Some(id) = id else { continue };
+
+            if norm_artist.is_empty() {
+                return Some(id);
+            }
+            let artists_match = track
+                .get("artists")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter().any(|a| {
+                        a.get("name")
+                            .and_then(|n| n.as_str())
+                            .map(|s| {
+                                let al = s.to_ascii_lowercase();
+                                al.contains(&norm_artist) || norm_artist.contains(&al)
+                            })
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+            if artists_match {
+                return Some(id);
+            }
+            if fallback_id.is_none() {
+                fallback_id = Some(id);
+            }
+        }
+        if fallback_id.is_some() {
+            return fallback_id;
+        }
+    }
+    None
+}
+
+fn search_netease_song_id(title: &str, artist: &str) -> Option<u64> {
+    let q = if artist.is_empty() {
+        title.to_string()
+    } else {
+        format!("{title} {artist}")
+    };
+    let url = format!(
+        "https://music.163.com/api/search/get/web?s={}&type=1&limit=3",
+        url_encode(&q)
+    );
+    let body = http_get_utf8(
+        &url,
+        &[("Referer", "https://music.163.com/")],
+        4000,
+    )
+    .ok()?;
+    let val: serde_json::Value = serde_json::from_str(&body).ok()?;
+    val.get("result")?
+        .get("songs")?
+        .as_array()?
+        .first()?
+        .get("id")?
+        .as_u64()
+}
+
+fn fetch_netease_lyrics(song_id: u64) -> Vec<LyricLine> {
+    let url = format!("https://music.163.com/api/song/lyric?id={song_id}&lv=1&tv=1");
+    let Ok(body) = http_get_utf8(&url, &[("Referer", "https://music.163.com/")], 4000) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) else {
+        return Vec::new();
+    };
+    let lrc = val
+        .get("lrc")
+        .and_then(|v| v.get("lyric"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let tlyric = val
+        .get("tlyric")
+        .and_then(|v| v.get("lyric"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    parse_lrc_with_translation(lrc, tlyric)
+}
+
+pub fn parse_lrc(raw: &str) -> Vec<(i64, String)> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let mut rest = line.trim();
+        let mut stamps = Vec::new();
+        while rest.starts_with('[') {
+            let Some(close) = rest.find(']') else {
+                break;
+            };
+            let tag = &rest[1..close];
+            if let Some(ms) = parse_lrc_timestamp(tag) {
+                stamps.push(ms);
+                rest = &rest[close + 1..];
+            } else {
+                // Metadata tag like [ar:...], [ti:...], skip line
+                stamps.clear();
+                break;
+            }
+        }
+        let text = rest.trim();
+        if !stamps.is_empty() && !text.is_empty() {
+            for ms in stamps {
+                out.push((ms, text.to_string()));
+            }
+        }
+    }
+    out.sort_by_key(|(ms, _)| *ms);
+    out
+}
+
+fn parse_lrc_timestamp(tag: &str) -> Option<i64> {
+    let (min_s, sec_s) = tag.split_once(':')?;
+    let mins: i64 = min_s.trim().parse().ok()?;
+    let (secs, frac_ms) = if let Some((s, f)) = sec_s.split_once('.') {
+        let sv: i64 = s.trim().parse().ok()?;
+        let ft = f.trim();
+        let fms = match ft.len() {
+            0 => 0,
+            1 => ft.parse::<i64>().ok()? * 100,
+            2 => ft.parse::<i64>().ok()? * 10,
+            _ => ft[..3].parse::<i64>().ok()?,
+        };
+        (sv, fms)
+    } else {
+        (sec_s.trim().parse::<i64>().ok()?, 0)
+    };
+    Some(mins * 60_000 + secs * 1000 + frac_ms)
+}
+
+pub fn parse_lrc_with_translation(lrc_raw: &str, trans_raw: &str) -> Vec<LyricLine> {
+    let base = parse_lrc(lrc_raw);
+    let trans = parse_lrc(trans_raw);
+
+    base.into_iter()
+        .map(|(ms, text)| {
+            let matched_trans = trans
+                .iter()
+                .min_by_key(|(tms, _)| (tms - ms).abs())
+                .filter(|(tms, _)| (tms - ms).abs() <= 450)
+                .map(|(_, tt)| tt.clone());
+            LyricLine {
+                time_ms: ms,
+                text,
+                translation: matched_trans,
+            }
+        })
+        .collect()
+}
+
+pub fn find_active_lyric(lines: &[LyricLine], pos_ms: i64) -> Option<&LyricLine> {
+    if lines.is_empty() {
+        return None;
+    }
+    let idx = lines.partition_point(|l| l.time_ms <= pos_ms);
+    if idx == 0 {
+        lines.first()
+    } else {
+        lines.get(idx - 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_multi_timestamp_lrc_and_translation() {
+        let lrc = "[ti:Test]\n[00:05.20]First line\n[00:10.500][01:02.15]Chorus line\n";
+        let trans = "[00:05.25]第一句\n[00:10.50]副歌\n";
+        let parsed = parse_lrc_with_translation(lrc, trans);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].time_ms, 5200);
+        assert_eq!(parsed[0].translation.as_deref(), Some("第一句"));
+        assert_eq!(parsed[1].time_ms, 10500);
+        assert_eq!(parsed[1].text, "Chorus line");
+        assert_eq!(parsed[2].time_ms, 62150);
+
+        assert_eq!(find_active_lyric(&parsed, 12000).unwrap().text, "Chorus line");
+        assert_eq!(find_active_lyric(&parsed, 6000).unwrap().text, "First line");
+    }
+}

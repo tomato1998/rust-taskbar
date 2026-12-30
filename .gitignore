@@ -1,0 +1,7 @@
+/target
+/dist
+*.log
+*.tmp
+config.local.toml
+todos.toml
+lyrics_cache/
