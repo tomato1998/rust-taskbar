@@ -270,6 +270,7 @@ pub fn spawn_ai_collector(
         let mut last_sig = String::new();
         let mut tracker = ActivityTracker::default();
         let mut t3_monitor = T3CodeMonitor::new();
+        let mut dsh_monitor = DeepSeekHarnessMonitor::new();
         while !stop.load(Ordering::Relaxed) {
             let ai_cfg = cfg
                 .read()
@@ -294,7 +295,19 @@ pub fn spawn_ai_collector(
                 }
             }
             if ai_cfg.watch_deepseek_harness && !hooked_tools.iter().any(|t| t == "DeepSeek") {
-                if let Some(e) = detect_deepseek_harness(&windows, &mut tracker, win_secs, ai_cfg.show_idle_tools) {
+                let (dsh_entry, dsh_events) = dsh_monitor.poll(
+                    &windows,
+                    win_secs,
+                    ai_cfg.show_idle_tools,
+                    ai_cfg.playback.notify_secs,
+                    ai_cfg.show_thinking,
+                    ai_cfg.show_quota,
+                );
+                for ev in dsh_events {
+                    hub.push_interrupt(ev);
+                    pushed_direct_event = true;
+                }
+                if let Some(e) = dsh_entry {
                     merged.push(e);
                 }
             }
@@ -643,75 +656,484 @@ fn lookup_antigravity_title(db: &Path, conv_id: &str) -> Option<String> {
         .filter(|s| !s.trim().is_empty())
 }
 
-fn detect_deepseek_harness(
-    windows: &[TopLevelWindowInfo],
-    tracker: &mut ActivityTracker,
-    active_window_secs: u64,
-    show_idle: bool,
-) -> Option<AiTaskEntry> {
-    let win_title = find_window_title(windows, "deepseek harness");
-    let appdata = std::env::var("APPDATA").ok()?;
-    let dsh_dir = PathBuf::from(appdata).join("@deepseek-ai").join("dsh-desktop");
-    let ops_path = dsh_dir.join("plugin-operations").join("operations.jsonl");
-
-    // Only track real plugin-operations log changes (ignore noisy Chromium DIPS-wal!)
-    let ops_sig = file_change_signature(&ops_path);
-    let is_running = tracker.observe("deepseek_harness", ops_sig, active_window_secs);
-
-    if !is_running && (!show_idle || win_title.is_none()) {
-        return None;
-    }
-
-    let task_name = win_title
-        .as_deref()
-        .map(|t| {
-            t.replace("— DeepSeek Harness", "")
-                .replace("- DeepSeek Harness", "")
-                .trim()
-                .to_string()
-        })
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Harness 工作区".to_string());
-
-    let step = parse_deepseek_ops_tail(&ops_path).unwrap_or_default();
-
-    Some(AiTaskEntry {
-        key: "auto::DeepSeek".to_string(),
-        tool_label: "DeepSeek".to_string(),
-        tool_color: 0xFF60_A5FA,
-        process_name: "DeepSeek Harness".to_string(),
-        task: truncate_chars(&task_name, 26),
-        step,
-        thinking: String::new(),
-        quota: String::new(),
-        status: if is_running {
-            AiRunState::Running
-        } else {
-            AiRunState::Idle
-        },
-        progress: None,
-        expires_at_epoch: epoch_secs() + 10,
-    })
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DshSessionState {
+    session_id: String,
+    title: String,
+    model: String,
+    turn_open: bool,
+    last_turn: u64,
+    pending_questions: usize,
 }
 
-fn parse_deepseek_ops_tail(path: &Path) -> Option<String> {
-    let tail = read_file_tail(path, 4096)?;
-    for line in tail.lines().rev() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+#[derive(Debug, Clone)]
+struct DshDiff {
+    active_entry: Option<AiTaskEntry>,
+    notifications: Vec<AiTaskEntry>,
+}
+
+/// Pure-logic state diff tracker for DeepSeek Harness `~/.dsh` sessions.
+/// Seeds on startup without false alerts, then detects running / waiting-approval / completed turns.
+#[derive(Default)]
+struct DeepSeekTracker {
+    seeded: bool,
+    known: HashMap<String, (bool, u64, usize)>,
+}
+
+impl DeepSeekTracker {
+    fn ingest(
+        &mut self,
+        sessions: &[DshSessionState],
+        stream_active: bool,
+        fallback_title: &str,
+    ) -> DshDiff {
+        if !self.seeded {
+            self.seeded = true;
+            for s in sessions {
+                self.known.insert(
+                    s.session_id.clone(),
+                    (s.turn_open, s.last_turn, s.pending_questions),
+                );
+            }
+            return DshDiff {
+                active_entry: None,
+                notifications: Vec::new(),
+            };
         }
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
-            for key in ["operation", "action", "type", "tool", "name", "status"] {
-                if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
-                    if !s.trim().is_empty() {
-                        return Some(truncate_chars(s.trim(), 28));
+
+        let mut notifications = Vec::new();
+        let mut active_entry = None;
+
+        for s in sessions {
+            let prev = self.known.get(&s.session_id).copied();
+            match prev {
+                None => {
+                    if s.pending_questions > 0 {
+                        notifications.push(make_dsh_entry(
+                            &format!("dsh::ask::{}", s.session_id),
+                            AiRunState::WaitingApproval,
+                            &s.title,
+                            &s.model,
+                        ));
+                    } else if s.turn_open {
+                        notifications.push(make_dsh_entry(
+                            &format!("dsh::run::{}", s.session_id),
+                            AiRunState::Running,
+                            &s.title,
+                            &s.model,
+                        ));
+                    } else if s.last_turn > 0 {
+                        notifications.push(make_dsh_entry(
+                            &format!("dsh::done::{}::{}", s.session_id, s.last_turn),
+                            AiRunState::Done,
+                            &s.title,
+                            &s.model,
+                        ));
+                    }
+                }
+                Some((old_open, old_turn, old_q)) => {
+                    if s.pending_questions > old_q {
+                        notifications.push(make_dsh_entry(
+                            &format!("dsh::ask::{}", s.session_id),
+                            AiRunState::WaitingApproval,
+                            &s.title,
+                            &s.model,
+                        ));
+                    } else if !old_open && s.turn_open {
+                        notifications.push(make_dsh_entry(
+                            &format!("dsh::run::{}", s.session_id),
+                            AiRunState::Running,
+                            &s.title,
+                            &s.model,
+                        ));
+                    } else if (old_open && !s.turn_open)
+                        || (!s.turn_open && s.last_turn > old_turn)
+                    {
+                        notifications.push(make_dsh_entry(
+                            &format!("dsh::done::{}::{}", s.session_id, s.last_turn),
+                            AiRunState::Done,
+                            &s.title,
+                            &s.model,
+                        ));
+                    }
+                }
+            }
+            self.known.insert(
+                s.session_id.clone(),
+                (s.turn_open, s.last_turn, s.pending_questions),
+            );
+
+            if s.pending_questions > 0 && active_entry.is_none() {
+                active_entry = Some(make_dsh_entry(
+                    "auto::DeepSeek",
+                    AiRunState::WaitingApproval,
+                    &s.title,
+                    &s.model,
+                ));
+            } else if s.turn_open && active_entry.is_none() {
+                active_entry = Some(make_dsh_entry(
+                    "auto::DeepSeek",
+                    AiRunState::Running,
+                    &s.title,
+                    &s.model,
+                ));
+            }
+        }
+
+        // If the compressed `session.v4.jsonl.zstd` stream is actively being written even before
+        // `session_projcache` flushes, report Running immediately!
+        if active_entry.is_none() && stream_active {
+            let best = sessions.first();
+            let title = best
+                .map(|s| s.title.as_str())
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or(fallback_title);
+            let model = best.map(|s| s.model.as_str()).unwrap_or("");
+            active_entry = Some(make_dsh_entry(
+                "auto::DeepSeek",
+                AiRunState::Running,
+                title,
+                model,
+            ));
+        }
+
+        DshDiff {
+            active_entry,
+            notifications,
+        }
+    }
+}
+
+fn make_dsh_entry(key: &str, status: AiRunState, title: &str, model: &str) -> AiTaskEntry {
+    let clean_title = title.trim();
+    let task = if clean_title.is_empty() {
+        "Harness 工作区".to_string()
+    } else {
+        truncate_chars(clean_title, 26)
+    };
+    let quota = if model.trim().is_empty() {
+        String::new()
+    } else {
+        truncate_chars(model.trim(), 14)
+    };
+    AiTaskEntry {
+        key: key.to_string(),
+        tool_label: "DeepSeek".to_string(),
+        tool_color: 0xFF3B_82F6,
+        process_name: "DeepSeek Harness".to_string(),
+        task,
+        step: String::new(),
+        thinking: String::new(),
+        quota,
+        status,
+        progress: None,
+        expires_at_epoch: epoch_secs() + 15,
+    }
+}
+
+/// Live DeepSeek Harness monitor watching:
+/// 1. `~/.dsh/storages/session_projcache/sessions/session-*.json` (structured turn/approval/question state)
+/// 2. `~/.dsh/sessions/*/*/session.v4.jsonl.zstd` (instant streaming activity trigger)
+/// 3. Legacy `%APPDATA%\@deepseek-ai\dsh-desktop\plugin-operations\operations.jsonl`
+struct DeepSeekHarnessMonitor {
+    dsh_home: Option<PathBuf>,
+    legacy_ops: Option<PathBuf>,
+    last_proj_sig: u64,
+    last_stream_sig: u64,
+    last_stream_change: Option<Instant>,
+    tracker: DeepSeekTracker,
+    cached_active: Option<AiTaskEntry>,
+}
+
+impl DeepSeekHarnessMonitor {
+    fn new() -> Self {
+        let dsh_home = std::env::var("USERPROFILE")
+            .ok()
+            .map(|h| PathBuf::from(h).join(".dsh"));
+        let legacy_ops = std::env::var("APPDATA").ok().map(|a| {
+            PathBuf::from(a)
+                .join("@deepseek-ai")
+                .join("dsh-desktop")
+                .join("plugin-operations")
+                .join("operations.jsonl")
+        });
+
+        let mut m = Self {
+            dsh_home,
+            legacy_ops,
+            last_proj_sig: 0,
+            last_stream_sig: 0,
+            last_stream_change: None,
+            tracker: DeepSeekTracker::default(),
+            cached_active: None,
+        };
+
+        // Seed baselines silently on startup
+        let (proj_sig, stream_sig) = m.compute_sigs();
+        m.last_proj_sig = proj_sig;
+        m.last_stream_sig = stream_sig;
+        let sessions = m.read_recent_sessions();
+        let _ = m.tracker.ingest(&sessions, false, "");
+        m
+    }
+
+    fn compute_sigs(&self) -> (u64, u64) {
+        let mut proj_sig = 0u64;
+        let mut stream_sig = 0u64;
+        if let Some(ref home) = self.dsh_home {
+            let proj_dir = home.join("storages").join("session_projcache").join("sessions");
+            proj_sig = dir_change_signature(&proj_dir);
+            stream_sig = dsh_sessions_stream_signature(&home.join("sessions"));
+        }
+        if let Some(ref ops) = self.legacy_ops {
+            stream_sig = stream_sig.wrapping_add(file_change_signature(ops).wrapping_mul(7));
+        }
+        (proj_sig, stream_sig)
+    }
+
+    fn read_recent_sessions(&self) -> Vec<DshSessionState> {
+        let Some(ref home) = self.dsh_home else {
+            return Vec::new();
+        };
+        let proj_dir = home.join("storages").join("session_projcache").join("sessions");
+        let Ok(rd) = fs::read_dir(&proj_dir) else {
+            return Vec::new();
+        };
+        let mut files: Vec<(SystemTime, PathBuf)> = Vec::new();
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("json") {
+                if let Ok(mt) = ent.metadata().and_then(|m| m.modified()) {
+                    files.push((mt, p));
+                }
+            }
+        }
+        // Only inspect the 6 most recently touched sessions to keep CPU near zero
+        files.sort_by_key(|a| std::cmp::Reverse(a.0));
+        files
+            .into_iter()
+            .take(6)
+            .filter_map(|(_, p)| parse_dsh_projcache_file(&p))
+            .collect()
+    }
+
+    fn poll(
+        &mut self,
+        windows: &[TopLevelWindowInfo],
+        active_window_secs: u64,
+        show_idle: bool,
+        notify_secs: u32,
+        show_thinking: bool,
+        show_quota: bool,
+    ) -> (Option<AiTaskEntry>, Vec<InterruptEvent>) {
+        let mut events = Vec::new();
+        let (proj_sig, stream_sig) = self.compute_sigs();
+
+        let proj_changed = proj_sig != 0 && proj_sig != self.last_proj_sig;
+        if proj_changed {
+            self.last_proj_sig = proj_sig;
+        }
+        let stream_changed = stream_sig != 0 && stream_sig != self.last_stream_sig;
+        if stream_changed {
+            self.last_stream_sig = stream_sig;
+            self.last_stream_change = Some(Instant::now());
+        }
+
+        let stream_active = self
+            .last_stream_change
+            .is_some_and(|t| t.elapsed() <= Duration::from_secs(active_window_secs));
+
+        let win_title = find_window_title(windows, "deepseek harness");
+        let clean_win_title = win_title
+            .as_deref()
+            .map(|t| {
+                t.replace("— DeepSeek Harness", "")
+                    .replace("- DeepSeek Harness", "")
+                    .trim()
+                    .to_string()
+            })
+            .unwrap_or_default();
+
+        if proj_changed || stream_changed {
+            let sessions = self.read_recent_sessions();
+            let diff = self.tracker.ingest(&sessions, stream_active, &clean_win_title);
+            self.cached_active = diff.active_entry;
+            for notif in diff.notifications {
+                events.push(build_agent_interrupt(
+                    &notif,
+                    notify_secs,
+                    show_thinking,
+                    show_quota,
+                ));
+            }
+        } else if !stream_active {
+            // If neither stream nor projcache updated recently, clear purely stream-inferred running state
+            if let Some(ref act) = self.cached_active {
+                if act.status == AiRunState::Running {
+                    let still_open = self
+                        .tracker
+                        .known
+                        .values()
+                        .any(|(open, _, _)| *open);
+                    if !still_open {
+                        self.cached_active = None;
                     }
                 }
             }
         }
+
+        let entry = if let Some(ref active) = self.cached_active {
+            Some(active.clone())
+        } else if show_idle && win_title.is_some() {
+            Some(make_dsh_entry(
+                "auto::DeepSeek",
+                AiRunState::Idle,
+                &clean_win_title,
+                "",
+            ))
+        } else {
+            None
+        };
+
+        (entry, events)
     }
-    None
+}
+
+fn dsh_sessions_stream_signature(sessions_root: &Path) -> u64 {
+    let Ok(rd) = fs::read_dir(sessions_root) else {
+        return 0;
+    };
+    let mut acc = 0u64;
+    for ws in rd.flatten() {
+        let ws_path = ws.path();
+        if !ws_path.is_dir() {
+            continue;
+        }
+        if let Ok(srd) = fs::read_dir(&ws_path) {
+            for sess in srd.flatten() {
+                let sp = sess.path();
+                if sp.is_dir() {
+                    let zstd = sp.join("session.v4.jsonl.zstd");
+                    if zstd.exists() {
+                        acc = acc.wrapping_add(file_change_signature(&zstd));
+                    } else {
+                        acc = acc.wrapping_add(dir_change_signature(&sp));
+                    }
+                } else {
+                    acc = acc.wrapping_add(file_change_signature(&sp));
+                }
+            }
+        }
+    }
+    acc
+}
+
+fn parse_dsh_projcache_file(path: &Path) -> Option<DshSessionState> {
+    let raw = fs::read_to_string(path).ok()?;
+    let sid = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("dsh")
+        .to_string();
+    parse_dsh_projcache_json(&sid, &raw)
+}
+
+fn parse_dsh_projcache_json(session_id: &str, raw: &str) -> Option<DshSessionState> {
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let rows = v.get("record")?.get("rows")?;
+
+    let title = rows
+        .get("title")
+        .and_then(|t| t.get("val"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    let model = rows
+        .get("modelSelection")
+        .and_then(|m| m.get("val"))
+        .and_then(|m| m.get("lastUsed"))
+        .and_then(|l| l.get("model"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    let tb_val = rows.get("turnBoundary").and_then(|t| t.get("val"));
+    let open_turn_seq = tb_val
+        .and_then(|v| v.get("openTurnStartSeq"))
+        .is_some_and(|v| !v.is_null());
+    let last_turn = tb_val
+        .and_then(|v| v.get("lastTurn"))
+        .and_then(|n| n.as_u64())
+        .unwrap_or(0);
+
+    let approval_open = rows
+        .get("approvalState")
+        .and_then(|a| a.get("val"))
+        .and_then(|v| v.get("turnOpen"))
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false);
+
+    let stats_val = rows.get("sessionStats").and_then(|s| s.get("val"));
+    let open_step = stats_val
+        .and_then(|v| v.get("openStep"))
+        .is_some_and(|v| !v.is_null());
+    let has_pending_calls = stats_val
+        .and_then(|v| v.get("pendingCalls"))
+        .and_then(|v| v.as_object())
+        .is_some_and(|m| !m.is_empty());
+
+    let active_questions = rows
+        .get("userQuestions")
+        .and_then(|q| q.get("val"))
+        .and_then(|v| v.get("questions"))
+        .and_then(|q| q.get("active"))
+        .and_then(|a| a.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+
+    let pending_cards = rows
+        .get("actionCards")
+        .and_then(|c| c.get("val"))
+        .and_then(|v| v.get("pendingStatus"))
+        .and_then(|p| p.as_object())
+        .map(|m| m.len())
+        .unwrap_or(0);
+
+    Some(DshSessionState {
+        session_id: session_id.to_string(),
+        title,
+        model,
+        turn_open: open_turn_seq || approval_open || open_step || has_pending_calls,
+        last_turn,
+        pending_questions: active_questions + pending_cards,
+    })
+}
+
+fn build_agent_interrupt(
+    entry: &AiTaskEntry,
+    notify_secs: u32,
+    show_thinking: bool,
+    show_quota: bool,
+) -> InterruptEvent {
+    let (badge, badge_color) = match entry.status {
+        AiRunState::WaitingApproval => ("AI 待确认".to_string(), 0xFFF5_9E0B),
+        AiRunState::Done => ("AI 完成".to_string(), 0xFF10_B981),
+        AiRunState::Error => ("AI 失败".to_string(), 0xFFEF_4444),
+        _ => ("AI".to_string(), ModuleId::AiTasks.default_badge_color()),
+    };
+    InterruptEvent {
+        module: ModuleId::AiTasks,
+        badge,
+        badge_color,
+        item: format_ai_item(entry, show_thinking, show_quota),
+        items: Vec::new(),
+        duration_secs: notify_secs,
+        priority_override: 0,
+        play_sound: false,
+    }
 }
 
 fn detect_qoder(
@@ -1537,5 +1959,43 @@ mod tests {
         assert_eq!(entry.tool_label, "T3 Code");
         assert_eq!(entry.status, AiRunState::Done);
         assert!(entry.task.contains("重构配置模块"));
+    }
+
+    #[test]
+    fn deepseek_harness_projcache_tracks_running_waiting_and_done_transitions() {
+        let idle_json = r#"{"version":7,"record":{"rows":{
+            "title":{"val":"NGA 插件开发"},
+            "turnBoundary":{"val":{"openTurnStartSeq":null,"lastTurn":10}},
+            "approvalState":{"val":{"turnOpen":false}},
+            "sessionStats":{"val":{"openStep":null,"pendingCalls":{}}},
+            "userQuestions":{"val":{"questions":{"active":[]}}},
+            "actionCards":{"val":{"pendingStatus":{}}},
+            "modelSelection":{"val":{"lastUsed":{"model":"deepseek-flash"}}}
+        }}}"#;
+        let s0 = parse_dsh_projcache_json("s1", idle_json).unwrap();
+        assert!(!s0.turn_open);
+        assert_eq!(s0.last_turn, 10);
+        assert_eq!(s0.title, "NGA 插件开发");
+
+        let mut tr = DeepSeekTracker::default();
+        // Startup baseline must NOT emit alerts
+        let seed = tr.ingest(std::slice::from_ref(&s0), false, "");
+        assert!(seed.notifications.is_empty());
+
+        // Turn opens -> Running notification
+        let mut s_run = s0.clone();
+        s_run.turn_open = true;
+        let d1 = tr.ingest(&[s_run], true, "");
+        assert_eq!(d1.notifications.len(), 1);
+        assert_eq!(d1.notifications[0].status, AiRunState::Running);
+        assert_eq!(d1.active_entry.as_ref().unwrap().status, AiRunState::Running);
+
+        // Turn finishes -> Done notification
+        let mut s_done = s0;
+        s_done.last_turn = 11;
+        let d2 = tr.ingest(&[s_done], false, "");
+        assert_eq!(d2.notifications.len(), 1);
+        assert_eq!(d2.notifications[0].status, AiRunState::Done);
+        assert!(d2.active_entry.is_none());
     }
 }
