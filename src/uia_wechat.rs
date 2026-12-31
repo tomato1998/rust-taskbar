@@ -252,7 +252,7 @@ pub fn parse_session_item_name(raw: &str) -> Option<WeChatSessionEntry> {
         return None;
     }
 
-    let mut muted = false;
+    let mut muted = is_collapsed_chat_folder(&sender);
     let mut unread_count = 0u32;
     let mut time_str = String::new();
     let mut preview_parts: Vec<&str> = Vec::new();
@@ -286,6 +286,13 @@ pub fn parse_session_item_name(raw: &str) -> Option<WeChatSessionEntry> {
         muted,
         raw_sig,
     })
+}
+
+fn is_collapsed_chat_folder(sender: &str) -> bool {
+    let s = sender.trim();
+    matches!(s, "折叠的聊天" | "折叠置顶聊天" | "折叠的群聊")
+        || s.starts_with("折叠的聊天")
+        || s.starts_with("折叠置顶聊天")
 }
 
 fn parse_unread_badge(line: &str) -> Option<u32> {
@@ -379,6 +386,11 @@ mod tests {
         assert_eq!(e2.sender, "技术交流群");
         assert_eq!(e2.unread_count, 15);
         assert!(e2.muted);
+
+        let raw3 = "折叠的聊天\n3条未读\n某群: 收到\n15:34\n";
+        let e3 = parse_session_item_name(raw3).unwrap();
+        assert_eq!(e3.sender, "折叠的聊天");
+        assert!(e3.muted);
     }
 
     #[test]

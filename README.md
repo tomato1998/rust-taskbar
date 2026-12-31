@@ -72,13 +72,13 @@
 前往 [**GitHub Releases**](https://github.com/tomato1998/rust-taskbar/releases/latest) 下载最新版本：
 
 ### 方式 1：安装/卸载程序（推荐）
-下载并运行 `RustTaskbar-Setup-0.3.3-x64.exe`：
+下载并运行 `RustTaskbar-Setup-0.3.4-x64.exe`：
 - 安装向导内可直接勾选 **开机自动启动**；
 - 覆盖升级自动关闭旧实例并平滑迁移配置；
 - 卸载时自动清理开机启动项。
 
 ### 方式 2：便携版（免安装）
-下载并解压 `RustTaskbar-0.3.3-portable-x64.zip` 后直接运行 `rust-taskbar.exe`。在同目录放置 `config.toml` 将自动启用便携模式。
+下载并解压 `RustTaskbar-0.3.4-portable-x64.zip` 后直接运行 `rust-taskbar.exe`。在同目录放置 `config.toml` 将自动启用便携模式。
 
 ### 方式 3：从源码编译与打包
 
