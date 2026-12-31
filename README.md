@@ -28,10 +28,10 @@ An ultra-lightweight modular Windows 11 taskbar ticker & status bar written in p
 ## 安装与运行
 
 ### 方式 1：安装/卸载程序（推荐）
-运行安装包 `dist\RustTaskbar-Setup-0.1.0-x64.exe`（支持安装向导内直接勾选 **开机自动启动**，覆盖升级自动关闭旧实例，卸载时自动清理开机自启项）。
+运行安装包 `dist\RustTaskbar-Setup-0.1.1-x64.exe`（支持安装向导内直接勾选 **开机自动启动**，覆盖升级自动关闭旧实例，卸载时自动清理开机自启项）。
 
 ### 方式 2：便携版（免安装）
-解压 `dist\RustTaskbar-0.1.0-portable-x64.zip` 后运行 `rust-taskbar.exe`。在同目录放置 `config.toml` 将自动启用便携模式；在任务栏信息条或托盘图标右键菜单中可随时勾选/取消 **开机自动启动**。
+解压 `dist\RustTaskbar-0.1.1-portable-x64.zip` 后运行 `rust-taskbar.exe`。在同目录放置 `config.toml` 将自动启用便携模式；在任务栏信息条或托盘图标右键菜单中可随时勾选/取消 **开机自动启动**。
 
 ### 方式 3：从源码编译与打包
 

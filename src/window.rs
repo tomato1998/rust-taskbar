@@ -24,6 +24,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::ptr;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -47,6 +48,8 @@ const TIMER_ANIM: usize = 1;
 const TIMER_MAINT: usize = 2;
 
 pub const WM_APP_DATA_UPDATED: u32 = WM_APP + 10;
+
+static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DragKind {
@@ -75,7 +78,6 @@ struct BarState {
     drag_start_cursor_x: i32,
     drag_start_offset_x: i32,
     drag_start_width: i32,
-    wm_taskbar_created: u32,
     tray_hwnd_cached: HWND,
 }
 
@@ -102,46 +104,31 @@ impl TaskbarApp {
             };
             RegisterClassW(&wc);
 
+            // Always create as top-level WS_POPUP first (Win32 rejects cross-process
+            // Shell_TrayWnd as hWndParent in CreateWindowExW for custom WS_CHILD classes),
+            // then embed via SetParent in apply_dock_mode.
             let title_w = to_wide("RustTaskbar");
-            let geom = probe_taskbar();
-            let tray_hwnd = geom.map_or(ptr::null_mut(), |g| g.tray_hwnd);
-            let want_embed = cfg.bar.dock_mode == DockMode::Embedded && !tray_hwnd.is_null();
-
-            let (ex_style, style, parent_hwnd) = if want_embed {
-                (
-                    WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                    windows_sys::Win32::UI::WindowsAndMessaging::WS_CHILD
-                        | WS_VISIBLE
-                        | windows_sys::Win32::UI::WindowsAndMessaging::WS_CLIPSIBLINGS,
-                    tray_hwnd,
-                )
-            } else {
-                (
-                    WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
-                    WS_POPUP | WS_VISIBLE,
-                    ptr::null_mut(),
-                )
-            };
-
             let hwnd = CreateWindowExW(
-                ex_style,
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
                 cls_w.as_ptr(),
                 title_w.as_ptr(),
-                style,
+                WS_POPUP | WS_VISIBLE,
                 16,
-                4,
+                1000,
                 cfg.bar.width,
                 cfg.bar.height,
-                parent_hwnd,
+                ptr::null_mut(),
                 ptr::null_mut(),
                 hinst,
                 ptr::null(),
             );
             if hwnd.is_null() {
-                return Err("创建任务栏主窗口失败".to_string());
+                let err = windows_sys::Win32::Foundation::GetLastError();
+                return Err(format!("创建任务栏主窗口失败 (GetLastError={err})"));
             }
 
-            let wm_taskbar_created = RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr());
+            let wm_tc = RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr());
+            WM_TASKBAR_CREATED.store(wm_tc, Ordering::Relaxed);
 
             let hwnd_num = hwnd as isize;
             let notify_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -160,11 +147,9 @@ impl TaskbarApp {
             let mut engine = DisplayEngine::new(&cfg);
             engine.sync_snapshots(runtime.hub.snapshot_all());
 
-            let embedded_active = if want_embed {
-                true
-            } else {
-                apply_dock_mode(hwnd, tray_hwnd, cfg.bar.dock_mode)
-            };
+            let geom = probe_taskbar();
+            let tray_hwnd = geom.map_or(ptr::null_mut(), |g| g.tray_hwnd);
+            let embedded_active = apply_dock_mode(hwnd, tray_hwnd, cfg.bar.dock_mode);
             let placement = geom
                 .map(|g| compute_placement(&g, &cfg.bar, embedded_active))
                 .unwrap_or(BarPlacement {
@@ -199,7 +184,6 @@ impl TaskbarApp {
                 drag_start_cursor_x: 0,
                 drag_start_offset_x: 0,
                 drag_start_width: 380,
-                wm_taskbar_created,
                 tray_hwnd_cached: tray_hwnd,
             }));
 
@@ -509,135 +493,167 @@ unsafe extern "system" fn bar_wnd_proc(
     if raw.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
-    Rc::increment_strong_count(raw);
-    let state_rc = Rc::from_raw(raw);
 
-    let taskbar_created_msg = state_rc.borrow().wm_taskbar_created;
+    // Check registered TaskbarCreated via lock-free atomic (never borrow RefCell on arbitrary
+    // synchronous Win32 notifications like WM_WINDOWPOSCHANGED / WM_SIZE / WM_STYLECHANGED!).
+    let taskbar_created_msg = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
     if taskbar_created_msg != 0 && msg == taskbar_created_msg {
-        let mut st = state_rc.borrow_mut();
-        refresh_taskbar_geometry(&mut st, true);
-        paint_bar(&mut st);
+        Rc::increment_strong_count(raw);
+        let state_rc = Rc::from_raw(raw);
+        if let Ok(mut st) = state_rc.try_borrow_mut() {
+            refresh_taskbar_geometry(&mut st, true);
+            paint_bar(&mut st);
+        }
         return 0;
     }
 
+    // Fast-path unhandled messages straight to DefWindowProcW without borrowing RefCell.
+    if !matches!(
+        msg,
+        WM_APP_DATA_UPDATED
+            | WM_TIMER
+            | WM_MOUSEMOVE
+            | WM_MOUSELEAVE
+            | WM_SETCURSOR
+            | WM_LBUTTONDOWN
+            | WM_LBUTTONUP
+            | WM_MBUTTONUP
+            | WM_MOUSEWHEEL
+            | WM_RBUTTONUP
+            | WM_TRAYICON
+            | WM_DESTROY
+    ) {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    Rc::increment_strong_count(raw);
+    let state_rc = Rc::from_raw(raw);
+
     match msg {
         WM_APP_DATA_UPDATED => {
-            let mut st = state_rc.borrow_mut();
-            let snaps = st.runtime.hub.snapshot_all();
-            st.engine.sync_snapshots(snaps);
-            let intrs = st.runtime.hub.drain_interrupts();
-            let cfg_clone = st.cfg.clone();
-            for ev in intrs {
-                st.engine.push_interrupt(ev, &cfg_clone);
+            if let Ok(mut st) = state_rc.try_borrow_mut() {
+                let snaps = st.runtime.hub.snapshot_all();
+                st.engine.sync_snapshots(snaps);
+                let intrs = st.runtime.hub.drain_interrupts();
+                let cfg_clone = st.cfg.clone();
+                for ev in intrs {
+                    st.engine.push_interrupt(ev, &cfg_clone);
+                }
+                paint_bar(&mut st);
+                sync_anim_timer(&mut st);
             }
-            paint_bar(&mut st);
-            sync_anim_timer(&mut st);
             0
         }
         WM_TIMER => {
-            let mut st = state_rc.borrow_mut();
-            let now = get_time_sec();
-            let dt = (now - st.last_tick_sec).clamp(0.0, 0.25);
-            st.last_tick_sec = now;
+            if let Ok(mut st) = state_rc.try_borrow_mut() {
+                let now = get_time_sec();
+                let dt = (now - st.last_tick_sec).clamp(0.0, 0.25);
+                st.last_tick_sec = now;
 
-            if wparam == TIMER_MAINT {
-                refresh_taskbar_geometry(&mut st, false);
-                let cfg_clone = st.cfg.clone();
-                let s = st.placement.dpi_scale;
-                if st.engine.tick_scaled(dt.max(0.2), s, &cfg_clone) {
-                    paint_bar(&mut st);
+                if wparam == TIMER_MAINT {
+                    refresh_taskbar_geometry(&mut st, false);
+                    let cfg_clone = st.cfg.clone();
+                    let s = st.placement.dpi_scale;
+                    if st.engine.tick_scaled(dt.max(0.2), s, &cfg_clone) {
+                        paint_bar(&mut st);
+                    }
+                    sync_anim_timer(&mut st);
+                } else if wparam == TIMER_ANIM {
+                    let cfg_clone = st.cfg.clone();
+                    let s = st.placement.dpi_scale;
+                    if st.engine.tick_scaled(dt, s, &cfg_clone) {
+                        paint_bar(&mut st);
+                    }
+                    sync_anim_timer(&mut st);
                 }
-                sync_anim_timer(&mut st);
-            } else if wparam == TIMER_ANIM {
-                let cfg_clone = st.cfg.clone();
-                let s = st.placement.dpi_scale;
-                if st.engine.tick_scaled(dt, s, &cfg_clone) {
-                    paint_bar(&mut st);
-                }
-                sync_anim_timer(&mut st);
             }
             0
         }
         WM_MOUSEMOVE => {
-            let mut st = state_rc.borrow_mut();
-            if !st.tracking_mouse {
-                let mut tme = TRACKMOUSEEVENT {
-                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: hwnd,
-                    dwHoverTime: 0,
-                };
-                TrackMouseEvent(&mut tme);
-                st.tracking_mouse = true;
-                st.engine.hovered = true;
-                paint_bar(&mut st);
-            }
-
-            if st.drag_kind != DragKind::None {
-                let mut pt = POINT { x: 0, y: 0 };
-                GetCursorPos(&mut pt);
-                let s = st.placement.dpi_scale.max(0.75);
-                let dx_dip = ((pt.x - st.drag_start_cursor_x) as f32 / s).round() as i32;
-                match st.drag_kind {
-                    DragKind::MoveBar => {
-                        st.cfg.bar.anchor = BarAnchor::Custom;
-                        st.cfg.bar.offset_x = (st.drag_start_offset_x + dx_dip).max(0);
-                    }
-                    DragKind::ResizeRight => {
-                        st.cfg.bar.width = (st.drag_start_width + dx_dip).clamp(160, 1200);
-                    }
-                    DragKind::None => {}
+            if let Ok(mut st) = state_rc.try_borrow_mut() {
+                if !st.tracking_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut tme);
+                    st.tracking_mouse = true;
+                    st.engine.hovered = true;
+                    paint_bar(&mut st);
                 }
-                refresh_taskbar_geometry(&mut st, false);
-                paint_bar(&mut st);
+
+                if st.drag_kind != DragKind::None {
+                    let mut pt = POINT { x: 0, y: 0 };
+                    GetCursorPos(&mut pt);
+                    let s = st.placement.dpi_scale.max(0.75);
+                    let dx_dip = ((pt.x - st.drag_start_cursor_x) as f32 / s).round() as i32;
+                    match st.drag_kind {
+                        DragKind::MoveBar => {
+                            st.cfg.bar.anchor = BarAnchor::Custom;
+                            st.cfg.bar.offset_x = (st.drag_start_offset_x + dx_dip).max(0);
+                        }
+                        DragKind::ResizeRight => {
+                            st.cfg.bar.width = (st.drag_start_width + dx_dip).clamp(160, 1200);
+                        }
+                        DragKind::None => {}
+                    }
+                    refresh_taskbar_geometry(&mut st, false);
+                    paint_bar(&mut st);
+                }
             }
             0
         }
         WM_MOUSELEAVE => {
-            let mut st = state_rc.borrow_mut();
-            st.tracking_mouse = false;
-            st.engine.hovered = false;
-            paint_bar(&mut st);
+            if let Ok(mut st) = state_rc.try_borrow_mut() {
+                st.tracking_mouse = false;
+                st.engine.hovered = false;
+                paint_bar(&mut st);
+            }
             0
         }
         WM_SETCURSOR => {
-            let st = state_rc.borrow();
-            let mut pt = POINT { x: 0, y: 0 };
-            GetCursorPos(&mut pt);
-            let local_x = pt.x - st.placement.screen_x;
-            if st.cfg.bar.allow_drag && local_x >= st.placement.width - 7 {
-                windows_sys::Win32::UI::WindowsAndMessaging::SetCursor(LoadCursorW(
-                    ptr::null_mut(),
-                    IDC_SIZEWE,
-                ));
-                return 1;
+            if let Ok(st) = state_rc.try_borrow() {
+                let mut pt = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut pt);
+                let local_x = pt.x - st.placement.screen_x;
+                let edge_px = (8.0 * st.placement.dpi_scale.max(0.75)) as i32;
+                if st.cfg.bar.allow_drag && local_x >= st.placement.width - edge_px {
+                    windows_sys::Win32::UI::WindowsAndMessaging::SetCursor(LoadCursorW(
+                        ptr::null_mut(),
+                        IDC_SIZEWE,
+                    ));
+                    return 1;
+                }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_LBUTTONDOWN => {
-            let mut st = state_rc.borrow_mut();
-            let mut pt = POINT { x: 0, y: 0 };
-            GetCursorPos(&mut pt);
-            let s = st.placement.dpi_scale.max(0.75);
-            let local_x = pt.x - st.placement.screen_x;
-            let edge_px = (8.0 * s) as i32;
-            if st.cfg.bar.allow_drag && local_x >= st.placement.width - edge_px {
-                st.drag_kind = DragKind::ResizeRight;
-                st.drag_start_cursor_x = pt.x;
-                st.drag_start_width = (st.placement.width as f32 / s).round() as i32;
-                SetCapture(hwnd);
-            } else if st.cfg.bar.allow_drag && is_alt_down() {
-                st.drag_kind = DragKind::MoveBar;
-                st.drag_start_cursor_x = pt.x;
-                let cur_px = st.placement.screen_x - probe_taskbar().map_or(0, |g| g.tray_rect.left);
-                st.drag_start_offset_x = (cur_px as f32 / s).round() as i32;
-                SetCapture(hwnd);
+            if let Ok(mut st) = state_rc.try_borrow_mut() {
+                let mut pt = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut pt);
+                let s = st.placement.dpi_scale.max(0.75);
+                let local_x = pt.x - st.placement.screen_x;
+                let edge_px = (8.0 * s) as i32;
+                if st.cfg.bar.allow_drag && local_x >= st.placement.width - edge_px {
+                    st.drag_kind = DragKind::ResizeRight;
+                    st.drag_start_cursor_x = pt.x;
+                    st.drag_start_width = (st.placement.width as f32 / s).round() as i32;
+                    SetCapture(hwnd);
+                } else if st.cfg.bar.allow_drag && is_alt_down() {
+                    st.drag_kind = DragKind::MoveBar;
+                    st.drag_start_cursor_x = pt.x;
+                    let cur_px =
+                        st.placement.screen_x - probe_taskbar().map_or(0, |g| g.tray_rect.left);
+                    st.drag_start_offset_x = (cur_px as f32 / s).round() as i32;
+                    SetCapture(hwnd);
+                }
             }
             0
         }
         WM_LBUTTONUP => {
-            let was_drag = {
-                let mut st = state_rc.borrow_mut();
+            let was_drag = if let Ok(mut st) = state_rc.try_borrow_mut() {
                 if st.drag_kind != DragKind::None {
                     st.drag_kind = DragKind::None;
                     ReleaseCapture();
@@ -646,6 +662,8 @@ unsafe extern "system" fn bar_wnd_proc(
                 } else {
                     false
                 }
+            } else {
+                true
             };
             if !was_drag {
                 handle_left_click(&state_rc);
@@ -653,24 +671,26 @@ unsafe extern "system" fn bar_wnd_proc(
             0
         }
         WM_MBUTTONUP => {
-            let mut st = state_rc.borrow_mut();
-            st.engine.toggle_manual_pause();
-            paint_bar(&mut st);
-            sync_anim_timer(&mut st);
+            if let Ok(mut st) = state_rc.try_borrow_mut() {
+                st.engine.toggle_manual_pause();
+                paint_bar(&mut st);
+                sync_anim_timer(&mut st);
+            }
             0
         }
         WM_MOUSEWHEEL => {
-            let delta = ((wparam >> 16) as i16) as i32;
-            let mut st = state_rc.borrow_mut();
-            let cfg_clone = st.cfg.clone();
-            st.engine.step_module(&cfg_clone, if delta > 0 { -1 } else { 1 });
-            paint_bar(&mut st);
-            sync_anim_timer(&mut st);
+            if let Ok(mut st) = state_rc.try_borrow_mut() {
+                let delta = ((wparam >> 16) as i16) as i32;
+                let cfg_clone = st.cfg.clone();
+                st.engine
+                    .step_module(&cfg_clone, if delta > 0 { -1 } else { 1 });
+                paint_bar(&mut st);
+                sync_anim_timer(&mut st);
+            }
             0
         }
         WM_RBUTTONUP => {
-            let (active_mod, paused, dock_mode, has_todo, has_wx) = {
-                let st = state_rc.borrow();
+            let menu_state = state_rc.try_borrow().ok().map(|st| {
                 let active = st
                     .engine
                     .slots
@@ -684,23 +704,28 @@ unsafe extern "system" fn bar_wnd_proc(
                     st.runtime.todo_store.first_active_id().is_some(),
                     st.runtime.wechat_store.unread_count() > 0,
                 )
-            };
-            let cmd = show_bar_menu(
-                hwnd,
-                active_mod,
-                paused,
-                dock_mode,
-                autostart::is_autostart_enabled(),
-                has_todo,
-                has_wx,
-            );
-            handle_menu_cmd(&state_rc, cmd);
+            });
+            if let Some((active_mod, paused, dock_mode, has_todo, has_wx)) = menu_state {
+                let cmd = show_bar_menu(
+                    hwnd,
+                    active_mod,
+                    paused,
+                    dock_mode,
+                    autostart::is_autostart_enabled(),
+                    has_todo,
+                    has_wx,
+                );
+                handle_menu_cmd(&state_rc, cmd);
+            }
             0
         }
         WM_TRAYICON => {
             let ev = (lparam & 0xFFFF) as u32;
             if ev == WM_RBUTTONUP {
-                let paused = state_rc.borrow().engine.manual_paused;
+                let paused = state_rc
+                    .try_borrow()
+                    .map(|st| st.engine.manual_paused)
+                    .unwrap_or(false);
                 let cmd = show_tray_menu(hwnd, paused, autostart::is_autostart_enabled());
                 handle_menu_cmd(&state_rc, cmd);
             } else if ev == WM_LBUTTONUP {
@@ -710,7 +735,6 @@ unsafe extern "system" fn bar_wnd_proc(
         }
         WM_DESTROY => {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            // Release the pointer owned by GWLP_USERDATA
             let _ = Rc::from_raw(raw);
             PostQuitMessage(0);
             0

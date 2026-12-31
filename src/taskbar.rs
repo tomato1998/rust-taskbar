@@ -3,11 +3,11 @@ use crate::win_util::{dpi_scale_for_hwnd, from_wide, to_wide};
 use std::ptr;
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, FindWindowW, GetAncestor, GetClassNameW, GetWindowLongPtrW, GetWindowRect,
-    IsWindowVisible, SetParent, SetWindowLongPtrW, SetWindowPos, GA_PARENT, GWL_EXSTYLE, GWL_STYLE,
-    HWND_TOP, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    EnumChildWindows, FindWindowW, GetClassNameW, GetWindowLongPtrW, GetWindowRect,
+    IsWindowVisible, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, WS_CHILD,
+    WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_VISIBLE,
 };
 
 #[derive(Clone, Copy)]
@@ -169,15 +169,9 @@ pub fn compute_placement(geom: &TaskbarGeometry, cfg: &BarConfig, embedded: bool
     let screen_x = geom.tray_rect.left + local_x;
     let screen_y = geom.tray_rect.top + local_y;
 
-    let (x, y) = if embedded {
-        (local_x, local_y)
-    } else {
-        (screen_x, screen_y)
-    };
-
     BarPlacement {
-        x,
-        y,
+        x: screen_x,
+        y: screen_y,
         screen_x,
         screen_y,
         width,
@@ -187,54 +181,42 @@ pub fn compute_placement(geom: &TaskbarGeometry, cfg: &BarConfig, embedded: bool
     }
 }
 
-/// Applies either `DockMode::Embedded` (true `WS_CHILD` embedded into `Shell_TrayWnd` via
-/// `SetParent`, placed at `HWND_TOP` above `ReBarWindow32`) or `DockMode::Overlay` (topmost popup).
+/// Applies taskbar docking mode:
+/// - `DockMode::Embedded`: binds the `WS_POPUP | WS_EX_LAYERED` bar to `Shell_TrayWnd` as its
+///   **owner window** (`GWLP_HWNDPARENT`). On Windows 11 (including 24H2/26H2 and StartAllBack),
+///   cross-process `SetParent` (`WS_CHILD`) + `UpdateLayeredWindow` is not composited by DWM over
+///   the acrylic taskbar, whereas an owner-bound layered popup composites with full 32-bit alpha
+///   directly in the taskbar's z-order band without attaching to Explorer's input queue.
+/// - `DockMode::Overlay`: unowned `HWND_TOPMOST` layered popup tracking taskbar bounds.
 pub fn apply_dock_mode(hwnd: HWND, tray_hwnd: HWND, desired: DockMode) -> bool {
+    const GWLP_HWNDPARENT: i32 = -8;
     unsafe {
+        // Ensure popup layered styles are clean
+        let mut style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        style &= !(WS_CHILD | WS_CLIPSIBLINGS);
+        style |= WS_POPUP | WS_VISIBLE;
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize);
+
+        let mut ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        ex |= WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
+
         match desired {
             DockMode::Embedded if !tray_hwnd.is_null() => {
-                // Reset WS_EX_LAYERED across SetParent so DWM creates a clean child layered surface
-                let mut ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-                ex &= !(WS_EX_TOPMOST | WS_EX_LAYERED);
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
-
-                // Win32 rule: call SetParent BEFORE switching WS_POPUP -> WS_CHILD
-                let _ = SetParent(hwnd, tray_hwnd);
-                let ok = GetAncestor(hwnd, GA_PARENT) == tray_hwnd;
-                if ok {
-                    let mut style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-                    style &= !WS_POPUP;
-                    style |= WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS;
-                    SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize);
-
-                    ex |= WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
-
-                    SetWindowPos(
-                        hwnd,
-                        HWND_TOP,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-                    );
-                    true
-                } else {
-                    apply_dock_mode(hwnd, ptr::null_mut(), DockMode::Overlay)
-                }
+                SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, tray_hwnd as isize);
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                );
+                true
             }
             _ => {
-                SetParent(hwnd, ptr::null_mut());
-                let mut style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-                style &= !(WS_CHILD | WS_CLIPSIBLINGS);
-                style |= WS_POPUP | WS_VISIBLE;
-                SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize);
-
-                let mut ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-                ex |= WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
-
+                SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, 0);
                 SetWindowPos(
                     hwnd,
                     HWND_TOPMOST,
@@ -250,30 +232,17 @@ pub fn apply_dock_mode(hwnd: HWND, tray_hwnd: HWND, desired: DockMode) -> bool {
     }
 }
 
-/// Positions the bar window and keeps its z-order right (above `ReBarWindow32` when embedded
-/// inside `Shell_TrayWnd`, or `HWND_TOPMOST` when in overlay mode).
+/// Positions the bar window in screen coordinates directly on the taskbar surface.
 pub fn apply_bar_position(hwnd: HWND, pl: &BarPlacement) {
     unsafe {
-        if pl.embedded {
-            SetWindowPos(
-                hwnd,
-                HWND_TOP,
-                pl.x,
-                pl.y,
-                pl.width,
-                pl.height,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-        } else {
-            SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                pl.x,
-                pl.y,
-                pl.width,
-                pl.height,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-        }
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            pl.screen_x,
+            pl.screen_y,
+            pl.width,
+            pl.height,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
     }
 }

@@ -116,7 +116,8 @@ fn main() {
     let com_hr = unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) };
     let _gdiplus = match GdiPlusGuard::new() {
         Ok(guard) => guard,
-        Err(_) => {
+        Err(e) => {
+            log_startup_error(&data_dir, &e);
             if com_hr >= 0 {
                 unsafe { CoUninitialize() };
             }
@@ -128,9 +129,10 @@ fn main() {
     };
 
     let cfg = AppConfig::load_or_create(&cfg_path);
-    let app = match TaskbarApp::create(cfg, cfg_path, data_dir) {
+    let app = match TaskbarApp::create(cfg, cfg_path, data_dir.clone()) {
         Ok(a) => a,
-        Err(_) => {
+        Err(e) => {
+            log_startup_error(&data_dir, &e);
             if com_hr >= 0 {
                 unsafe { CoUninitialize() };
             }
@@ -166,4 +168,9 @@ fn main() {
             let _ = std::process::Command::new(exe).args(args).spawn();
         }
     }
+}
+
+fn log_startup_error(data_dir: &std::path::Path, msg: &str) {
+    let _ = std::fs::create_dir_all(data_dir);
+    let _ = std::fs::write(data_dir.join("last_error.log"), msg);
 }
