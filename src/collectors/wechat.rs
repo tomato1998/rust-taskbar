@@ -63,7 +63,7 @@ impl WeChatStore {
                 (
                     c.modules.wechat.privacy_mode,
                     c.modules.wechat.max_preview_chars,
-                    c.modules.wechat.playback.interrupt_secs,
+                    c.modules.wechat.playback.notify_secs,
                 )
             })
             .unwrap_or((PrivacyMode::Full, 36, 10));
@@ -75,7 +75,9 @@ impl WeChatStore {
             badge: "微信新消息".to_string(),
             badge_color: ModuleId::WeChat.default_badge_color(),
             item,
+            items: Vec::new(),
             duration_secs: intr_secs,
+            priority_override: 0,
             play_sound: false,
         });
     }

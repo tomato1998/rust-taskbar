@@ -50,6 +50,21 @@ pub enum ScrollStyle {
     StaticEllipsis,
 }
 
+/// Controls when a module is eligible to occupy the taskbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModuleDisplayMode {
+    /// Stay visible whenever active content exists (e.g. Lyrics while music plays, AI while running);
+    /// hide automatically when idle/empty.
+    #[default]
+    AlwaysWhenActive,
+    /// Never show while idle; ONLY show for `notify_secs` seconds when an event/alert fires
+    /// (ideal for WeChat, Todo due reminders, Stock alerts/periodic ticks, or Lyrics as song-change event).
+    EventOnly,
+    /// Always participate in regular carousel rotation when enabled and non-empty.
+    Carousel,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StockColorScheme {
@@ -91,6 +106,8 @@ pub struct BarConfig {
     pub pinned_slot0: Option<ModuleId>,
     pub pause_on_hover: bool,
     pub hide_in_fullscreen: bool,
+    /// Automatically hide the bar surface when no module has active content or notifications.
+    pub hide_when_idle: bool,
     pub allow_drag: bool,
     pub fps: u32,
 }
@@ -101,13 +118,14 @@ impl Default for BarConfig {
             dock_mode: DockMode::Embedded,
             anchor: BarAnchor::LeftAuto,
             offset_x: 10,
-            width: 360,
+            width: 380,
             height: 36,
             layout_mode: LayoutMode::Carousel,
             slot_count: 2,
             pinned_slot0: Some(ModuleId::Lyrics),
             pause_on_hover: true,
             hide_in_fullscreen: true,
+            hide_when_idle: true,
             allow_drag: true,
             fps: 30,
         }
@@ -162,12 +180,18 @@ impl Default for ScrollConfig {
     }
 }
 
-/// Shared per-module playback & marquee scrolling settings.
+/// Shared per-module priority, display policy, notification duration & marquee scrolling settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModulePlaybackConfig {
     pub enabled: bool,
     pub order: u32,
+    /// Display priority (1..=100, higher wins when multiple modules are active simultaneously).
+    pub priority: u32,
+    /// Controls whether this module stays persistent while active, only pops up on events, or rotates.
+    pub display_mode: ModuleDisplayMode,
+    /// How long (in seconds) an event notification from this module stays on screen.
+    pub notify_secs: u32,
     pub include_in_carousel: bool,
     pub dwell_secs: u32,
     pub scroll_style: ScrollStyle,
@@ -177,6 +201,7 @@ pub struct ModulePlaybackConfig {
     pub item_cycle_secs: u32,
     pub skip_when_empty: bool,
     pub interrupt_on_event: bool,
+    /// Legacy alias kept for backwards-compatible TOML files; mirrored with `notify_secs`.
     pub interrupt_secs: u32,
 }
 
@@ -185,6 +210,9 @@ impl Default for ModulePlaybackConfig {
         Self {
             enabled: true,
             order: 1,
+            priority: 50,
+            display_mode: ModuleDisplayMode::AlwaysWhenActive,
+            notify_secs: 10,
             include_in_carousel: true,
             dwell_secs: 10,
             scroll_style: ScrollStyle::MarqueeIfOverflow,
@@ -193,8 +221,8 @@ impl Default for ModulePlaybackConfig {
             marquee_pause_ms: 1000,
             item_cycle_secs: 5,
             skip_when_empty: true,
-            interrupt_on_event: false,
-            interrupt_secs: 8,
+            interrupt_on_event: true,
+            interrupt_secs: 10,
         }
     }
 }
@@ -214,12 +242,15 @@ impl Default for LyricsModuleConfig {
         Self {
             playback: ModulePlaybackConfig {
                 order: 1,
+                priority: 50,
+                display_mode: ModuleDisplayMode::AlwaysWhenActive,
+                notify_secs: 10,
                 dwell_secs: 15,
                 marquee_speed_px_s: 36.0,
                 marquee_pause_ms: 1200,
                 skip_when_empty: true,
-                interrupt_on_event: false,
-                interrupt_secs: 0,
+                interrupt_on_event: true,
+                interrupt_secs: 10,
                 ..Default::default()
             },
             show_translation: true,
@@ -238,6 +269,26 @@ pub struct StockModuleConfig {
     pub aliases: BTreeMap<String, String>,
     pub color_scheme: StockColorScheme,
     pub refresh_secs: u32,
+    /// Periodic ticker broadcast interval in seconds (default 180s = 3 minutes; 0 = alert-only).
+    pub periodic_interval_secs: u32,
+    /// Trigger volatility alert when |daily change_pct| >= threshold (e.g. 2.0%). 0 = disabled.
+    pub alert_abs_pct: f64,
+    /// Trigger volatility alert when short-term delta since last sample >= threshold (e.g. 0.5%).
+    pub alert_delta_pct: f64,
+    /// Optional subset of symbols monitored for volatility alerts (empty = monitor all symbols).
+    pub alert_symbols: Vec<String>,
+    /// Independent font family for stock ticker (empty = inherit global font).
+    pub font_family: String,
+    /// Independent font size in DIP for stock ticker (0 = inherit global font size).
+    pub font_size: f32,
+    /// Custom hex color for rising quotes (e.g. "#D92D20" vivid crimson).
+    pub up_color: String,
+    /// Custom hex color for falling quotes (e.g. "#047857" vivid emerald).
+    pub down_color: String,
+    /// Custom hex color for flat quotes.
+    pub flat_color: String,
+    /// Custom hex color for stock symbol/name (empty = follow taskbar theme).
+    pub name_color: String,
 }
 
 impl Default for StockModuleConfig {
@@ -250,12 +301,17 @@ impl Default for StockModuleConfig {
         Self {
             playback: ModulePlaybackConfig {
                 order: 2,
+                priority: 70,
+                display_mode: ModuleDisplayMode::EventOnly,
+                notify_secs: 15,
                 dwell_secs: 12,
                 scroll_style: ScrollStyle::ContinuousTicker,
                 marquee_speed_px_s: 44.0,
                 marquee_pause_ms: 600,
                 item_cycle_secs: 4,
                 skip_when_empty: true,
+                interrupt_on_event: true,
+                interrupt_secs: 15,
                 ..Default::default()
             },
             symbols: vec![
@@ -266,7 +322,17 @@ impl Default for StockModuleConfig {
             ],
             aliases,
             color_scheme: StockColorScheme::Cn,
-            refresh_secs: 5,
+            refresh_secs: 10,
+            periodic_interval_secs: 180,
+            alert_abs_pct: 2.0,
+            alert_delta_pct: 0.5,
+            alert_symbols: Vec::new(),
+            font_family: String::new(),
+            font_size: 0.0,
+            up_color: "#D92D20".to_string(),
+            down_color: "#047857".to_string(),
+            flat_color: "#475569".to_string(),
+            name_color: String::new(),
         }
     }
 }
@@ -281,6 +347,8 @@ pub struct AiTasksModuleConfig {
     pub watch_qoder: bool,
     pub watch_deepseek_harness: bool,
     pub show_idle_tools: bool,
+    pub show_thinking: bool,
+    pub show_quota: bool,
     pub active_window_secs: u64,
 }
 
@@ -289,12 +357,15 @@ impl Default for AiTasksModuleConfig {
         Self {
             playback: ModulePlaybackConfig {
                 order: 3,
+                priority: 80,
+                display_mode: ModuleDisplayMode::AlwaysWhenActive,
+                notify_secs: 10,
                 dwell_secs: 12,
                 marquee_speed_px_s: 38.0,
                 item_cycle_secs: 5,
                 skip_when_empty: true,
                 interrupt_on_event: true,
-                interrupt_secs: 8,
+                interrupt_secs: 10,
                 ..Default::default()
             },
             watch_antigravity: true,
@@ -302,6 +373,8 @@ impl Default for AiTasksModuleConfig {
             watch_qoder: true,
             watch_deepseek_harness: true,
             show_idle_tools: false,
+            show_thinking: true,
+            show_quota: true,
             active_window_secs: 90,
         }
     }
@@ -322,6 +395,9 @@ impl Default for WeChatModuleConfig {
         Self {
             playback: ModulePlaybackConfig {
                 order: 4,
+                priority: 95,
+                display_mode: ModuleDisplayMode::EventOnly,
+                notify_secs: 10,
                 dwell_secs: 8,
                 marquee_speed_px_s: 40.0,
                 skip_when_empty: true,
@@ -343,6 +419,8 @@ pub struct TodoModuleConfig {
     pub playback: ModulePlaybackConfig,
     pub play_sound_on_due: bool,
     pub show_completed: bool,
+    /// Start reminding N minutes before due_at (0 = only at exact due time).
+    pub remind_before_mins: u32,
 }
 
 impl Default for TodoModuleConfig {
@@ -350,16 +428,20 @@ impl Default for TodoModuleConfig {
         Self {
             playback: ModulePlaybackConfig {
                 order: 5,
+                priority: 90,
+                display_mode: ModuleDisplayMode::EventOnly,
+                notify_secs: 20,
                 dwell_secs: 8,
                 marquee_speed_px_s: 36.0,
                 item_cycle_secs: 5,
-                skip_when_empty: false,
+                skip_when_empty: true,
                 interrupt_on_event: true,
-                interrupt_secs: 15,
+                interrupt_secs: 20,
                 ..Default::default()
             },
             play_sound_on_due: true,
             show_completed: false,
+            remind_before_mins: 5,
         }
     }
 }
@@ -394,14 +476,29 @@ impl Default for LocalApiConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    /// Schema version: 0/1 = legacy v0.1, 2 = v0.2 priority/event-driven defaults.
+    pub config_version: u32,
     pub bar: BarConfig,
     pub appearance: AppearanceConfig,
     pub scroll: ScrollConfig,
     pub modules: ModulesConfig,
     pub local_api: LocalApiConfig,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            config_version: 2,
+            bar: BarConfig::default(),
+            appearance: AppearanceConfig::default(),
+            scroll: ScrollConfig::default(),
+            modules: ModulesConfig::default(),
+            local_api: LocalApiConfig::default(),
+        }
+    }
 }
 
 impl AppConfig {
@@ -439,21 +536,52 @@ impl AppConfig {
         self.appearance.font_size = self.appearance.font_size.clamp(10.0, 22.0);
         self.appearance.corner_radius = self.appearance.corner_radius.clamp(0.0, 20.0);
         self.scroll.transition_ms = self.scroll.transition_ms.clamp(0, 800);
-        self.modules.stock.refresh_secs = self.modules.stock.refresh_secs.clamp(2, 300);
+        self.modules.stock.refresh_secs = self.modules.stock.refresh_secs.clamp(3, 300);
+        self.modules.stock.periodic_interval_secs =
+            self.modules.stock.periodic_interval_secs.min(86400);
+        self.modules.stock.alert_abs_pct = self.modules.stock.alert_abs_pct.clamp(0.0, 50.0);
+        self.modules.stock.alert_delta_pct = self.modules.stock.alert_delta_pct.clamp(0.0, 30.0);
+        if self.modules.stock.font_size > 0.0 {
+            self.modules.stock.font_size = self.modules.stock.font_size.clamp(10.0, 22.0);
+        }
         self.modules.wechat.max_preview_chars = self.modules.wechat.max_preview_chars.clamp(8, 120);
+        self.modules.todo.remind_before_mins = self.modules.todo.remind_before_mins.min(180);
         for m in ModuleId::ALL {
             let p = self.playback_mut(m);
+            p.priority = p.priority.clamp(1, 100);
+            p.notify_secs = p.notify_secs.clamp(2, 300);
+            p.interrupt_secs = p.notify_secs;
             p.dwell_secs = p.dwell_secs.clamp(2, 300);
             p.marquee_speed_px_s = p.marquee_speed_px_s.clamp(10.0, 160.0);
             p.marquee_pause_ms = p.marquee_pause_ms.clamp(0, 5000);
             p.item_cycle_secs = p.item_cycle_secs.clamp(2, 120);
-            p.interrupt_secs = p.interrupt_secs.clamp(0, 120);
         }
     }
 
     pub fn load_or_create(path: &Path) -> Self {
         if let Ok(content) = fs::read_to_string(path) {
             if let Ok(mut cfg) = toml::from_str::<AppConfig>(&content) {
+                // Migrate legacy v0.1 configs (missing config_version) to v0.2 priority/event defaults
+                if !content.contains("config_version") || cfg.config_version < 2 {
+                    cfg.config_version = 2;
+                    cfg.bar.hide_when_idle = true;
+                    cfg.modules.wechat.playback.display_mode = ModuleDisplayMode::EventOnly;
+                    cfg.modules.wechat.playback.priority = 95;
+                    cfg.modules.wechat.playback.notify_secs = 10;
+                    cfg.modules.todo.playback.display_mode = ModuleDisplayMode::EventOnly;
+                    cfg.modules.todo.playback.priority = 90;
+                    cfg.modules.todo.playback.notify_secs = 20;
+                    cfg.modules.ai_tasks.playback.display_mode = ModuleDisplayMode::AlwaysWhenActive;
+                    cfg.modules.ai_tasks.playback.priority = 80;
+                    cfg.modules.stock.playback.display_mode = ModuleDisplayMode::EventOnly;
+                    cfg.modules.stock.playback.priority = 70;
+                    cfg.modules.stock.playback.notify_secs = 15;
+                    cfg.modules.lyrics.playback.display_mode = ModuleDisplayMode::AlwaysWhenActive;
+                    cfg.modules.lyrics.playback.priority = 50;
+                    cfg.sanitize();
+                    let _ = cfg.save_to_path(path);
+                    return cfg;
+                }
                 cfg.sanitize();
                 return cfg;
             }
@@ -493,7 +621,6 @@ pub fn resolve_data_dir(custom_config: Option<&Path>) -> PathBuf {
             }
         }
     }
-    // Portable mode: config.toml next to exe
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             if dir.join("config.toml").exists() {
@@ -528,28 +655,35 @@ pub fn parse_hex_rgb(s: &str, fallback: (u8, u8, u8)) -> (u8, u8, u8) {
     }
 }
 
+pub fn format_hex_rgb(r: u8, g: u8, b: u8) -> String {
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn config_roundtrip_preserves_per_module_scroll_settings() {
+    fn config_roundtrip_preserves_per_module_priority_and_stock_colors() {
         let mut cfg = AppConfig::default();
-        cfg.modules.stock.playback.dwell_secs = 22;
-        cfg.modules.stock.playback.scroll_style = ScrollStyle::ContinuousTicker;
-        cfg.modules.stock.playback.marquee_speed_px_s = 55.0;
-        cfg.modules.lyrics.playback.marquee_enabled = false;
-        cfg.bar.layout_mode = LayoutMode::MultiSlot;
+        cfg.modules.wechat.playback.priority = 98;
+        cfg.modules.wechat.playback.display_mode = ModuleDisplayMode::EventOnly;
+        cfg.modules.wechat.playback.notify_secs = 14;
+        cfg.modules.stock.periodic_interval_secs = 240;
+        cfg.modules.stock.up_color = "#E11D48".to_string();
+        cfg.modules.stock.font_family = "Consolas".to_string();
 
         let serialized = toml::to_string_pretty(&cfg).expect("serialize");
         let parsed: AppConfig = toml::from_str(&serialized).expect("deserialize");
-        assert_eq!(parsed.modules.stock.playback.dwell_secs, 22);
+        assert_eq!(parsed.modules.wechat.playback.priority, 98);
         assert_eq!(
-            parsed.modules.stock.playback.scroll_style,
-            ScrollStyle::ContinuousTicker
+            parsed.modules.wechat.playback.display_mode,
+            ModuleDisplayMode::EventOnly
         );
-        assert!(!parsed.modules.lyrics.playback.marquee_enabled);
-        assert_eq!(parsed.bar.layout_mode, LayoutMode::MultiSlot);
+        assert_eq!(parsed.modules.wechat.playback.notify_secs, 14);
+        assert_eq!(parsed.modules.stock.periodic_interval_secs, 240);
+        assert_eq!(parsed.modules.stock.up_color, "#E11D48");
+        assert_eq!(parsed.modules.stock.font_family, "Consolas");
     }
 
     #[test]
@@ -557,10 +691,12 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.bar.width = 50;
         cfg.bar.slot_count = 99;
+        cfg.modules.lyrics.playback.priority = 999;
         cfg.modules.lyrics.playback.marquee_speed_px_s = 999.0;
         cfg.sanitize();
         assert_eq!(cfg.bar.width, 160);
         assert_eq!(cfg.bar.slot_count, 3);
+        assert_eq!(cfg.modules.lyrics.playback.priority, 100);
         assert_eq!(cfg.modules.lyrics.playback.marquee_speed_px_s, 160.0);
     }
 }

@@ -19,7 +19,7 @@ use crate::gdiplus::{
     STRING_TRIMMING_ELLIPSIS_CHARACTER, STRING_TRIMMING_NONE, TEXT_RENDERING_HINT_ANTI_ALIAS,
     UNIT_PIXEL,
 };
-use crate::model::{SpanTone, TextSpan};
+use crate::model::{ModuleId, SpanTone, TextSpan};
 use crate::win_util::{is_taskbar_light_theme, to_wide};
 use std::ptr;
 
@@ -34,6 +34,8 @@ impl BarRenderer {
         }
     }
 
+    /// Renders active slots onto the layered surface. Returns `true` if any visible frame was drawn
+    /// (returns `false` when all modules are idle and `hide_when_idle` is enabled).
     pub fn render(
         &mut self,
         width: i32,
@@ -41,15 +43,15 @@ impl BarRenderer {
         dpi_scale: f32,
         cfg: &AppConfig,
         engine: &mut DisplayEngine,
-    ) {
+    ) -> bool {
         if !self.surface.ensure_size(width, height) {
-            return;
+            return false;
         }
         self.surface.clear();
 
         let frames = engine.resolve_frames(cfg);
         if frames.is_empty() {
-            return;
+            return false;
         }
 
         let s = dpi_scale.clamp(0.75, 4.0);
@@ -76,7 +78,7 @@ impl BarRenderer {
         unsafe {
             let mut g: *mut GpGraphics = ptr::null_mut();
             if GdipCreateFromHDC(self.surface.hdc(), &mut g) != 0 || g.is_null() {
-                return;
+                return false;
             }
             GdipSetSmoothingMode(g, SMOOTHING_MODE_HIGH_QUALITY);
             GdipSetPixelOffsetMode(g, PIXEL_OFFSET_MODE_HIGH_QUALITY);
@@ -87,9 +89,6 @@ impl BarRenderer {
             let radius = cfg.appearance.corner_radius * s;
             let is_interrupt = frames.first().is_some_and(|f| f.is_interrupt);
 
-            // 1. Background: completely transparent when bg_opacity == 0 (native taskbar blend),
-            // with only a whisper-subtle Fluent hover tint (like native taskbar buttons)
-            // or a subtle colored underline/glow during priority interrupts.
             if !transparent_bg {
                 let hovered_boost = if engine.hovered { 24u8 } else { 0u8 };
                 let actual_alpha = cfg.appearance.bg_opacity.saturating_add(hovered_boost);
@@ -128,7 +127,6 @@ impl BarRenderer {
                     GdipDeletePath(path);
                 }
             } else if engine.hovered {
-                // Native Windows 11 taskbar-like subtle hover wash (no opaque box)
                 let path = create_rounded_rect_path(1.0, 1.0, wf - 2.0, hf - 2.0, 6.0 * s);
                 let wash = if is_dark {
                     argb(24, 255, 255, 255)
@@ -147,7 +145,6 @@ impl BarRenderer {
                     GdipDeletePath(path);
                 }
             } else if is_interrupt {
-                // Subtle pulsing bottom accent bar for interrupts without adding a background box
                 let f = &frames[0];
                 let bar_a = (150.0 + 100.0 * f.pulse_phase) as u8;
                 let mut br: *mut GpSolidFill = ptr::null_mut();
@@ -170,18 +167,7 @@ impl BarRenderer {
                 }
             }
 
-            // 2. Prepare DPI-scaled GDI+ fonts & string formats
-            let font_fam = create_font_family(&cfg.appearance.font_family);
-            let font_px = cfg.appearance.font_size * s;
-            let badge_px = (cfg.appearance.font_size - 2.0).max(9.5) * s;
-
-            let mut font_reg: *mut GpFont = ptr::null_mut();
-            let mut font_bold: *mut GpFont = ptr::null_mut();
-            let mut font_badge: *mut GpFont = ptr::null_mut();
-            GdipCreateFont(font_fam, font_px, FONT_STYLE_REGULAR, UNIT_PIXEL, &mut font_reg);
-            GdipCreateFont(font_fam, font_px, FONT_STYLE_BOLD, UNIT_PIXEL, &mut font_bold);
-            GdipCreateFont(font_fam, badge_px, FONT_STYLE_BOLD, UNIT_PIXEL, &mut font_badge);
-
+            // Prepare string formats
             let mut fmt_typo: *mut GpStringFormat = ptr::null_mut();
             GdipStringFormatGetGenericTypographic(&mut fmt_typo);
             if !fmt_typo.is_null() {
@@ -210,7 +196,6 @@ impl BarRenderer {
                 GdipSetStringFormatLineAlign(fmt_badge, STRING_ALIGNMENT_CENTER);
             }
 
-            // 3. Render each slot
             let slot_count = frames.len();
             let pad_x = 6.0 * s;
             let inner_w = (wf - pad_x * 2.0).max(20.0 * s);
@@ -239,6 +224,34 @@ impl BarRenderer {
                     }
                 }
 
+                // Per-module font selection (Stock supports independent font family & size!)
+                let (fam_name, base_pt) = if frame.module == ModuleId::Stock {
+                    let ff = if cfg.modules.stock.font_family.trim().is_empty() {
+                        cfg.appearance.font_family.as_str()
+                    } else {
+                        cfg.modules.stock.font_family.trim()
+                    };
+                    let fs = if cfg.modules.stock.font_size > 0.0 {
+                        cfg.modules.stock.font_size
+                    } else {
+                        cfg.appearance.font_size
+                    };
+                    (ff, fs)
+                } else {
+                    (cfg.appearance.font_family.as_str(), cfg.appearance.font_size)
+                };
+
+                let font_fam = create_font_family(fam_name);
+                let font_px = base_pt * s;
+                let badge_px = (cfg.appearance.font_size - 2.0).max(9.5) * s;
+
+                let mut font_reg: *mut GpFont = ptr::null_mut();
+                let mut font_bold: *mut GpFont = ptr::null_mut();
+                let mut font_badge: *mut GpFont = ptr::null_mut();
+                GdipCreateFont(font_fam, font_px, FONT_STYLE_REGULAR, UNIT_PIXEL, &mut font_reg);
+                GdipCreateFont(font_fam, font_px, FONT_STYLE_BOLD, UNIT_PIXEL, &mut font_bold);
+                GdipCreateFont(font_fam, badge_px, FONT_STYLE_BOLD, UNIT_PIXEL, &mut font_badge);
+
                 let (content_w, viewport_x, viewport_w, scrolled) = draw_slot(
                     g,
                     frame,
@@ -257,6 +270,19 @@ impl BarRenderer {
                     fmt_ellipsis,
                     fmt_badge,
                 );
+
+                if !font_reg.is_null() {
+                    GdipDeleteFont(font_reg);
+                }
+                if !font_bold.is_null() {
+                    GdipDeleteFont(font_bold);
+                }
+                if !font_badge.is_null() {
+                    GdipDeleteFont(font_badge);
+                }
+                if !font_fam.is_null() {
+                    GdipDeleteFontFamily(font_fam);
+                }
 
                 let sig = hash_spans(&frame.spans);
                 measured_updates.push((idx, content_w, viewport_w, sig, frame.is_interrupt));
@@ -281,18 +307,6 @@ impl BarRenderer {
             if !fmt_badge.is_null() {
                 GdipDeleteStringFormat(fmt_badge);
             }
-            if !font_reg.is_null() {
-                GdipDeleteFont(font_reg);
-            }
-            if !font_bold.is_null() {
-                GdipDeleteFont(font_bold);
-            }
-            if !font_badge.is_null() {
-                GdipDeleteFont(font_badge);
-            }
-            if !font_fam.is_null() {
-                GdipDeleteFontFamily(font_fam);
-            }
             GdipDeleteGraphics(g);
         }
 
@@ -303,6 +317,8 @@ impl BarRenderer {
         for (idx, cw, vw, sig, is_intr) in measured_updates {
             engine.report_slot_metrics(idx, cw, vw, sig, is_intr);
         }
+
+        true
     }
 }
 
@@ -337,15 +353,15 @@ unsafe fn draw_slot(
     if cfg.appearance.show_module_badge {
         let badge_w_text = measure_text(g, &frame.badge, font_badge, fmt_typo);
         let dot_extra = if frame.active_dot { 8.0 * s } else { 0.0 };
-        let badge_w = (badge_w_text + 12.0 * s + dot_extra).clamp(32.0 * s, 108.0 * s);
+        let badge_w = (badge_w_text + 12.0 * s + dot_extra).clamp(32.0 * s, 118.0 * s);
         let badge_h = (bar_h - 10.0 * s).clamp(18.0 * s, 24.0 * s);
         let badge_y = (bar_h - badge_h) * 0.5 + y_shift * 0.4;
 
         let bpath = create_rounded_rect_path(cursor_x, badge_y, badge_w, badge_h, badge_h * 0.45);
         let badge_bg_a = if frame.is_interrupt {
-            (230.0 * alpha_mul) as u8
+            (235.0 * alpha_mul) as u8
         } else {
-            (210.0 * alpha_mul) as u8
+            (215.0 * alpha_mul) as u8
         };
         let mut bfill: *mut GpSolidFill = ptr::null_mut();
         GdipCreateSolidFill(with_alpha(frame.badge_color, badge_bg_a), &mut bfill);
@@ -691,40 +707,59 @@ unsafe fn create_font_family(name: &str) -> *mut GpFontFamily {
 }
 
 fn resolve_span_color(tone: SpanTone, is_dark: bool, cfg: &AppConfig, alpha_mul: f32) -> u32 {
+    let stk = &cfg.modules.stock;
+    let up_rgb = parse_hex_rgb(
+        &stk.up_color,
+        if is_dark { (255, 96, 102) } else { (217, 45, 32) },
+    );
+    let down_rgb = parse_hex_rgb(
+        &stk.down_color,
+        if is_dark { (52, 211, 153) } else { (4, 120, 87) },
+    );
+
     let (r, g, b) = match tone {
         SpanTone::Primary => {
             if is_dark {
                 (244, 247, 255)
             } else {
-                (20, 24, 34)
+                (17, 24, 39)
             }
         }
         SpanTone::Secondary => {
             if is_dark {
                 (176, 186, 206)
             } else {
-                (76, 86, 106)
+                (71, 85, 105)
             }
         }
         SpanTone::Accent => {
             if is_dark {
                 parse_hex_rgb(&cfg.appearance.accent_color, (76, 194, 255))
             } else {
-                (0, 102, 204)
+                (0, 95, 184)
             }
         }
-        SpanTone::Positive => match (cfg.modules.stock.color_scheme, is_dark) {
-            (StockColorScheme::Cn, true) => (255, 96, 102),
-            (StockColorScheme::Cn, false) => (217, 45, 32),
-            (StockColorScheme::Us, true) => (52, 211, 153),
-            (StockColorScheme::Us, false) => (15, 138, 95),
+        SpanTone::Positive => match stk.color_scheme {
+            StockColorScheme::Cn => up_rgb,
+            StockColorScheme::Us => down_rgb,
         },
-        SpanTone::Negative => match (cfg.modules.stock.color_scheme, is_dark) {
-            (StockColorScheme::Cn, true) => (52, 211, 153),
-            (StockColorScheme::Cn, false) => (15, 138, 95),
-            (StockColorScheme::Us, true) => (255, 96, 102),
-            (StockColorScheme::Us, false) => (217, 45, 32),
+        SpanTone::Negative => match stk.color_scheme {
+            StockColorScheme::Cn => down_rgb,
+            StockColorScheme::Us => up_rgb,
         },
+        SpanTone::StockName => {
+            if !stk.name_color.trim().is_empty() {
+                parse_hex_rgb(&stk.name_color, (17, 24, 39))
+            } else if is_dark {
+                (244, 247, 255)
+            } else {
+                (17, 24, 39)
+            }
+        }
+        SpanTone::StockFlat => parse_hex_rgb(
+            &stk.flat_color,
+            if is_dark { (160, 174, 192) } else { (71, 85, 105) },
+        ),
         SpanTone::Warning => {
             if is_dark {
                 (251, 191, 36)
@@ -734,7 +769,6 @@ fn resolve_span_color(tone: SpanTone, is_dark: bool, cfg: &AppConfig, alpha_mul:
         }
         SpanTone::Custom(c) => {
             let a = (((c >> 24) as f32) * alpha_mul).clamp(0.0, 255.0) as u8;
-            // Slightly darken bright custom pastels on light taskbar for strong contrast
             if !is_dark {
                 let cr = (((c >> 16) & 0xFF) as f32 * 0.72) as u8;
                 let cg = (((c >> 8) & 0xFF) as f32 * 0.72) as u8;

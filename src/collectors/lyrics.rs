@@ -1,6 +1,6 @@
-use crate::config::AppConfig;
+use crate::config::{AppConfig, ModuleDisplayMode};
 use crate::http_client::{http_get_utf8, url_encode};
-use crate::model::{DisplayItem, ModuleId, ModuleSnapshot, StateHub, TextSpan};
+use crate::model::{DisplayItem, InterruptEvent, ModuleId, ModuleSnapshot, StateHub, TextSpan};
 use crate::smtc;
 use crate::win_util::{enumerate_titled_windows, get_tick_ms};
 use serde::{Deserialize, Serialize};
@@ -56,17 +56,19 @@ pub fn spawn_lyrics_collector(
             let loop_dt_ms = last_loop_instant.elapsed().as_millis() as i64;
             last_loop_instant = Instant::now();
 
-            let (enabled, show_trans, offset_ms, prefer_netease_only) = {
+            let (enabled, display_mode, notify_secs, show_trans, offset_ms, prefer_netease_only) = {
                 let c = cfg.read().ok();
                 c.map(|g| {
                     (
                         g.modules.lyrics.playback.enabled,
+                        g.modules.lyrics.playback.display_mode,
+                        g.modules.lyrics.playback.notify_secs,
                         g.modules.lyrics.show_translation,
                         g.modules.lyrics.lyric_offset_ms,
                         g.modules.lyrics.prefer_netease_only,
                     )
                 })
-                .unwrap_or((true, true, 0, false))
+                .unwrap_or((true, ModuleDisplayMode::AlwaysWhenActive, 10, true, 0, false))
             };
 
             if !enabled {
@@ -92,10 +94,42 @@ pub fn spawn_lyrics_collector(
                 }
 
                 let track_key = format!("{}||{}", media.title, media.artist);
+                let mut track_changed = false;
                 if track_key != last_track_key {
                     last_track_key = track_key;
+                    track_changed = true;
                     local_play_pos_ms = media.position_ms;
                     current_lines = resolve_lyrics_for_track(&media.title, &media.artist, &cache_dir);
+                }
+
+                // When Lyrics is configured as EventOnly ("歌曲播放作为通知事件"), emit a timed
+                // notification on track change / playback start!
+                if track_changed && display_mode == ModuleDisplayMode::EventOnly {
+                    let song_label = if media.artist.is_empty() {
+                        media.title.clone()
+                    } else {
+                        format!("{} - {}", media.title, media.artist)
+                    };
+                    hub.push_interrupt(InterruptEvent {
+                        module: ModuleId::Lyrics,
+                        badge: if media.is_netease {
+                            "♪ 网易云".to_string()
+                        } else {
+                            "♪ 正在播放".to_string()
+                        },
+                        badge_color: ModuleId::Lyrics.default_badge_color(),
+                        item: DisplayItem {
+                            id: "lyric-event".to_string(),
+                            spans: vec![TextSpan::primary(song_label)],
+                            click_process: Some("cloudmusic".to_string()),
+                            alert: false,
+                        },
+                        items: Vec::new(),
+                        duration_secs: notify_secs,
+                        priority_override: 0,
+                        play_sound: false,
+                    });
+                    on_updated();
                 }
 
                 // Some players (including NetEase Cloud Music) report Position=0ms on SMTC.

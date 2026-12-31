@@ -22,7 +22,13 @@ pub struct AiHookPayload {
     pub task: String,
     #[serde(default)]
     pub step: String,
-    /// "running" | "done" | "error" | "idle"
+    /// Optional live thinking / reasoning summary.
+    #[serde(default)]
+    pub thinking: String,
+    /// Optional quota / usage summary (e.g., "额度 82%", "45k tok").
+    #[serde(default)]
+    pub quota: String,
+    /// "running" | "thinking" | "done" | "error" | "idle"
     #[serde(default = "default_status")]
     pub status: String,
     #[serde(default)]
@@ -51,6 +57,8 @@ pub struct AiTaskEntry {
     pub process_name: String,
     pub task: String,
     pub step: String,
+    pub thinking: String,
+    pub quota: String,
     pub status: AiRunState,
     pub progress: Option<u8>,
     pub expires_at_epoch: u64,
@@ -58,6 +66,7 @@ pub struct AiTaskEntry {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AiRunState {
+    Thinking,
     Running,
     Done,
     Error,
@@ -67,6 +76,7 @@ pub enum AiRunState {
 impl AiRunState {
     pub fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
+            "thinking" | "reasoning" | "planning" => Self::Thinking,
             "running" | "active" | "working" | "executing" => Self::Running,
             "done" | "completed" | "finished" | "success" => Self::Done,
             "error" | "failed" | "fail" => Self::Error,
@@ -76,11 +86,16 @@ impl AiRunState {
 
     pub fn zh_label(self) -> &'static str {
         match self {
+            Self::Thinking => "思考中",
             Self::Running => "执行中",
             Self::Done => "已完成",
             Self::Error => "失败",
             Self::Idle => "空闲",
         }
+    }
+
+    pub fn is_busy(self) -> bool {
+        matches!(self, Self::Thinking | Self::Running)
     }
 }
 
@@ -111,6 +126,8 @@ impl AiHookStore {
             process_name: proc_name.clone(),
             task: payload.task.trim().to_string(),
             step: payload.step.trim().to_string(),
+            thinking: payload.thinking.trim().to_string(),
+            quota: payload.quota.trim().to_string(),
             status,
             progress: payload.progress.map(|p| p.min(100)),
             expires_at_epoch: now + ttl,
@@ -125,11 +142,17 @@ impl AiHookStore {
         };
 
         if should_interrupt {
-            let intr_secs = self
+            let (intr_secs, show_t, show_q) = self
                 .cfg
                 .read()
-                .map(|c| c.modules.ai_tasks.playback.interrupt_secs)
-                .unwrap_or(8);
+                .map(|c| {
+                    (
+                        c.modules.ai_tasks.playback.notify_secs,
+                        c.modules.ai_tasks.show_thinking,
+                        c.modules.ai_tasks.show_quota,
+                    )
+                })
+                .unwrap_or((10, true, true));
             hub.push_interrupt(InterruptEvent {
                 module: ModuleId::AiTasks,
                 badge: format!("AI · {label}"),
@@ -138,8 +161,10 @@ impl AiHookStore {
                 } else {
                     0xFF10_B981
                 },
-                item: format_ai_item(&entry),
+                item: format_ai_item(&entry, show_t, show_q),
+                items: Vec::new(),
                 duration_secs: intr_secs,
+                priority_override: 0,
                 play_sound: false,
             });
         }
@@ -232,27 +257,34 @@ pub fn spawn_ai_collector(
                 }
             }
 
-            // Running tasks first
+            // Active/Thinking tasks first; hide idle tools unless explicitly enabled
+            if !ai_cfg.show_idle_tools {
+                merged.retain(|e| e.status.is_busy() || e.status == AiRunState::Error);
+            }
             merged.sort_by_key(|e| match e.status {
-                AiRunState::Running => 0,
-                AiRunState::Error => 1,
-                AiRunState::Done => 2,
-                AiRunState::Idle => 3,
+                AiRunState::Thinking => 0,
+                AiRunState::Running => 1,
+                AiRunState::Error => 2,
+                AiRunState::Done => 3,
+                AiRunState::Idle => 4,
             });
 
-            let has_running = merged.iter().any(|e| e.status == AiRunState::Running);
-            let items: Vec<DisplayItem> = merged.iter().map(format_ai_item).collect();
+            let has_running = merged.iter().any(|e| e.status.is_busy());
+            let items: Vec<DisplayItem> = merged
+                .iter()
+                .map(|e| format_ai_item(e, ai_cfg.show_thinking, ai_cfg.show_quota))
+                .collect();
             let sig: String = items.iter().map(|i| i.plain_text()).collect::<Vec<_>>().join("||");
 
             if sig != last_sig {
                 last_sig = sig;
                 let badge = if has_running {
-                    let running_cnt = merged
-                        .iter()
-                        .filter(|e| e.status == AiRunState::Running)
-                        .count();
+                    let running_cnt = merged.iter().filter(|e| e.status.is_busy()).count();
+                    let any_thinking = merged.iter().any(|e| e.status == AiRunState::Thinking);
                     if running_cnt > 1 {
                         format!("AI ({running_cnt})")
+                    } else if any_thinking {
+                        "AI 思考".to_string()
                     } else {
                         "AI 执行".to_string()
                     }
@@ -286,7 +318,7 @@ fn sleep_ms(stop: &AtomicBool, ms: u64) {
     }
 }
 
-fn format_ai_item(entry: &AiTaskEntry) -> DisplayItem {
+fn format_ai_item(entry: &AiTaskEntry, show_thinking: bool, show_quota: bool) -> DisplayItem {
     let mut spans = Vec::new();
     spans.push(TextSpan::bold(
         format!("[{}] ", entry.tool_label),
@@ -294,9 +326,10 @@ fn format_ai_item(entry: &AiTaskEntry) -> DisplayItem {
     ));
 
     let status_tone = match entry.status {
+        AiRunState::Thinking => SpanTone::Warning,
         AiRunState::Running => SpanTone::Accent,
-        AiRunState::Done => SpanTone::Custom(0xFF34_D399),
-        AiRunState::Error => SpanTone::Custom(0xFFFF_6066),
+        AiRunState::Done => SpanTone::Custom(0xFF10_B981),
+        AiRunState::Error => SpanTone::Custom(0xFFEF_4444),
         AiRunState::Idle => SpanTone::Secondary,
     };
 
@@ -315,11 +348,22 @@ fn format_ai_item(entry: &AiTaskEntry) -> DisplayItem {
     if !entry.task.is_empty() {
         spans.push(TextSpan::primary(&entry.task));
     }
-    if !entry.step.is_empty() {
+    let detail = if show_thinking && !entry.thinking.is_empty() {
+        format!("思考: {}", entry.thinking)
+    } else if !entry.step.is_empty() {
+        entry.step.clone()
+    } else {
+        String::new()
+    };
+    if !detail.is_empty() {
         if !entry.task.is_empty() {
             spans.push(TextSpan::secondary(" · "));
         }
-        spans.push(TextSpan::secondary(&entry.step));
+        spans.push(TextSpan::secondary(detail));
+    }
+    if show_quota && !entry.quota.is_empty() {
+        spans.push(TextSpan::secondary(" · "));
+        spans.push(TextSpan::bold(&entry.quota, SpanTone::Accent));
     }
 
     DisplayItem {
@@ -359,12 +403,12 @@ fn detect_antigravity(
 
     let mut conv_title = win_title.clone().unwrap_or_default();
     let mut step = String::new();
+    let mut thinking = String::new();
     let mut newest_age = u64::MAX;
 
     if let Some((ref conv_id, lock_age)) = latest_conv {
         newest_age = lock_age;
 
-        // Check transcript.jsonl tail for live focus / tool step
         let transcript = agy_dir
             .join("brain")
             .join(conv_id)
@@ -373,12 +417,15 @@ fn detect_antigravity(
             .join("transcript.jsonl");
         if let Some(tage) = file_age_secs(&transcript) {
             newest_age = newest_age.min(tage);
-            if let Some(focus) = parse_antigravity_transcript_tail(&transcript) {
-                step = focus;
+            if let Some((is_thought, text)) = parse_antigravity_transcript_tail(&transcript) {
+                if is_thought {
+                    thinking = text;
+                } else {
+                    step = text;
+                }
             }
         }
 
-        // Look up title from conversation_summaries.db if window title is empty
         if conv_title.is_empty() {
             let db = agy_dir.join("conversation_summaries.db");
             if let Some(t) = lookup_antigravity_title(&db, conv_id) {
@@ -396,19 +443,27 @@ fn detect_antigravity(
         return None;
     }
 
+    let quota = read_antigravity_model_tag(&agy_dir).unwrap_or_default();
+
     Some(AiTaskEntry {
         key: "auto::Antigravity".to_string(),
         tool_label: "Antigravity".to_string(),
-        tool_color: 0xFF38_BDF8,
+        tool_color: 0xFF02_84C7,
         process_name: "Antigravity".to_string(),
         task: if conv_title.is_empty() {
             "Agent 会话".to_string()
         } else {
-            truncate_chars(&conv_title, 28)
+            truncate_chars(&conv_title, 26)
         },
         step,
+        thinking: thinking.clone(),
+        quota,
         status: if is_running {
-            AiRunState::Running
+            if !thinking.is_empty() {
+                AiRunState::Thinking
+            } else {
+                AiRunState::Running
+            }
         } else {
             AiRunState::Idle
         },
@@ -417,7 +472,22 @@ fn detect_antigravity(
     })
 }
 
-fn parse_antigravity_transcript_tail(path: &Path) -> Option<String> {
+fn read_antigravity_model_tag(agy_dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(agy_dir.join("antigravity_state.pbtxt")).ok()?;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("last_selected_agent_model:") {
+            let val = rest.trim().trim_matches('"');
+            if !val.is_empty() {
+                let short = val.strip_prefix("MODEL_PLACEHOLDER_").unwrap_or(val);
+                return Some(format!("模型:{short}"));
+            }
+        }
+    }
+    None
+}
+
+fn parse_antigravity_transcript_tail(path: &Path) -> Option<(bool, String)> {
     let tail = read_file_tail(path, 16384)?;
     for line in tail.lines().rev() {
         if let Some(found) = extract_focus_from_transcript_line(line) {
@@ -427,14 +497,22 @@ fn parse_antigravity_transcript_tail(path: &Path) -> Option<String> {
     None
 }
 
-fn extract_focus_from_transcript_line(line: &str) -> Option<String> {
+fn extract_focus_from_transcript_line(line: &str) -> Option<(bool, String)> {
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
+        if let Some(s) = find_json_string_key(&val, "thought")
+            .or_else(|| find_json_string_key(&val, "thinking"))
+        {
+            let clean = s.trim();
+            if !clean.is_empty() && clean != "\\" {
+                return Some((true, truncate_chars(clean, 30)));
+            }
+        }
         if let Some(s) = find_json_string_key(&val, "focus")
             .or_else(|| find_json_string_key(&val, "toolSummary"))
         {
             let clean = s.trim();
             if !clean.is_empty() && clean != "\\" {
-                return Some(truncate_chars(clean, 32));
+                return Some((false, truncate_chars(clean, 30)));
             }
         }
     }
@@ -528,6 +606,8 @@ fn detect_deepseek_harness(
         process_name: "DeepSeek Harness".to_string(),
         task: truncate_chars(&task_name, 26),
         step,
+        thinking: String::new(),
+        quota: String::new(),
         status: if is_running {
             AiRunState::Running
         } else {
@@ -626,6 +706,8 @@ fn detect_qoder(
         } else {
             String::new()
         },
+        thinking: String::new(),
+        quota: String::new(),
         status: if is_running {
             AiRunState::Running
         } else {
@@ -682,6 +764,8 @@ fn detect_cursor(
         } else {
             String::new()
         },
+        thinking: String::new(),
+        quota: String::new(),
         status: if is_running {
             AiRunState::Running
         } else {
@@ -767,7 +851,9 @@ mod tests {
                 session_id: "s1".into(),
                 task: "重构认证".into(),
                 step: "运行测试".into(),
-                status: "running".into(),
+                thinking: "分析 Token 刷新边界".into(),
+                quota: "额度 82%".into(),
+                status: "thinking".into(),
                 progress: Some(50),
                 ttl_secs: 30,
             },
@@ -782,6 +868,8 @@ mod tests {
                 session_id: "s1".into(),
                 task: "重构认证".into(),
                 step: "全部通过".into(),
+                thinking: String::new(),
+                quota: "额度 81%".into(),
                 status: "done".into(),
                 progress: Some(100),
                 ttl_secs: 30,
@@ -797,8 +885,8 @@ mod tests {
     fn extracts_focus_cleanly_from_transcript_json() {
         let line = r#"{"toolCalls":[{"name":"update_focus","args":{"focus":"Running live tests"}}]}"#;
         assert_eq!(
-            extract_focus_from_transcript_line(line).as_deref(),
-            Some("Running live tests")
+            extract_focus_from_transcript_line(line),
+            Some((false, "Running live tests".to_string()))
         );
     }
 }

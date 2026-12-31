@@ -43,11 +43,11 @@ impl ModuleId {
 
     pub fn default_badge_color(self) -> u32 {
         match self {
-            ModuleId::Lyrics => 0xFFE6_0026,   // NetEase Red
-            ModuleId::Stock => 0xFFD9_7706,    // Amber Gold
-            ModuleId::AiTasks => 0xFF02_84C7,  // Sky Blue
-            ModuleId::WeChat => 0xFF07_C160,   // WeChat Green
-            ModuleId::Todo => 0xFF63_66F1,     // Indigo
+            ModuleId::Lyrics => 0xFFE6_0026,  // NetEase Red
+            ModuleId::Stock => 0xFFD9_7706,   // Amber Gold
+            ModuleId::AiTasks => 0xFF02_84C7, // Sky Blue
+            ModuleId::WeChat => 0xFF07_C160,  // WeChat Green
+            ModuleId::Todo => 0xFF63_66F1,    // Indigo
         }
     }
 }
@@ -62,6 +62,8 @@ pub enum SpanTone {
     Positive,
     Negative,
     Warning,
+    StockName,
+    StockFlat,
     Custom(u32),
 }
 
@@ -112,7 +114,7 @@ pub struct DisplayItem {
     pub spans: Vec<TextSpan>,
     /// Optional target process name to focus on click (e.g. "Cursor", "Weixin").
     pub click_process: Option<String>,
-    /// Whether this item represents an active alert (e.g. due todo, error, unread).
+    /// Whether this item represents an active alert (e.g. due todo, error, unread, stock spike).
     pub alert: bool,
 }
 
@@ -161,7 +163,13 @@ pub struct InterruptEvent {
     pub badge: String,
     pub badge_color: u32,
     pub item: DisplayItem,
+    /// Optional multiple items (e.g., periodic stock ticker broadcast across all watchlist stocks).
+    #[serde(default)]
+    pub items: Vec<DisplayItem>,
     pub duration_secs: u32,
+    /// Optional priority override (0 = use module configured priority).
+    #[serde(default)]
+    pub priority_override: u32,
     pub play_sound: bool,
 }
 
@@ -191,8 +199,7 @@ impl StateHub {
 
     pub fn push_interrupt(&self, ev: InterruptEvent) {
         if let Ok(mut guard) = self.pending_interrupts.write() {
-            // Keep queue bounded
-            if guard.len() >= 8 {
+            if guard.len() >= 12 {
                 guard.remove(0);
             }
             guard.push(ev);

@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::ptr;
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
-    OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    ChooseColorW, GetOpenFileNameW, GetSaveFileNameW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW,
+    OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
@@ -262,4 +262,41 @@ pub fn pick_import_toml(owner: HWND) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Opens the native Windows color picker dialog (`ChooseColorW`) and returns `(r, g, b)`.
+pub fn pick_rgb_color(owner: HWND, initial: (u8, u8, u8)) -> Option<(u8, u8, u8)> {
+    let mut custom_colors: [u32; 16] = [
+        0x0020_2DD9, // #D92D20 Red
+        0x0057_7804, // #047857 Emerald
+        0x0066_60FF, // #FF6066 Light Red
+        0x0099_D334, // #34D399 Mint Green
+        0x00EB_6325, // #2563EB Blue
+        0x000B_9EF5, // #F59E0B Amber
+        0x0069_5547, // #475569 Slate
+        0x0027_1811, // #111827 Ink
+        0x00FF_FFFF,
+        0x00E2_E8F0,
+        0x00D8_B4FE,
+        0x0060_C107,
+        0x00F6_823B,
+        0x0044_44EF,
+        0x0081_B910,
+        0x0000_0000,
+    ];
+    let init_bgr = (initial.0 as u32) | ((initial.1 as u32) << 8) | ((initial.2 as u32) << 16);
+    let mut cc: CHOOSECOLORW = unsafe { std::mem::zeroed() };
+    cc.lStructSize = std::mem::size_of::<CHOOSECOLORW>() as u32;
+    cc.hwndOwner = owner;
+    cc.rgbResult = init_bgr;
+    cc.lpCustColors = custom_colors.as_mut_ptr();
+    cc.Flags = CC_FULLOPEN | CC_RGBINIT;
+    if unsafe { ChooseColorW(&mut cc) } != 0 {
+        let r = (cc.rgbResult & 0xFF) as u8;
+        let g = ((cc.rgbResult >> 8) & 0xFF) as u8;
+        let b = ((cc.rgbResult >> 16) & 0xFF) as u8;
+        Some((r, g, b))
+    } else {
+        None
+    }
 }

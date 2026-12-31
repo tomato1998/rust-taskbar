@@ -1,11 +1,13 @@
 use crate::config::AppConfig;
 use crate::http_client::{http_get_gbk, http_get_utf8};
-use crate::model::{DisplayItem, ModuleId, ModuleSnapshot, SpanTone, StateHub, TextSpan};
+use crate::model::{
+    DisplayItem, InterruptEvent, ModuleId, ModuleSnapshot, SpanTone, StateHub, TextSpan,
+};
 use crate::win_util::{get_tick_ms, local_now_ymd_hm};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct StockQuote {
@@ -23,56 +25,141 @@ pub fn spawn_stock_collector(
     on_updated: Arc<dyn Fn() + Send + Sync>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        while !stop.load(Ordering::Relaxed) {
-            let (enabled, symbols, aliases, refresh_secs) = {
-                let c = cfg.read().ok();
-                c.map(|g| {
-                    (
-                        g.modules.stock.playback.enabled,
-                        g.modules.stock.symbols.clone(),
-                        g.modules.stock.aliases.clone(),
-                        g.modules.stock.refresh_secs,
-                    )
-                })
-                .unwrap_or((true, Vec::new(), BTreeMap::new(), 5))
-            };
+        let mut prev_pcts: HashMap<String, f64> = HashMap::new();
+        let mut last_alert_time: HashMap<String, Instant> = HashMap::new();
+        let mut last_periodic = Instant::now() - Duration::from_secs(9999);
+        let mut seeded_startup = false;
 
-            if !enabled || symbols.is_empty() {
+        while !stop.load(Ordering::Relaxed) {
+            let stk_cfg = cfg
+                .read()
+                .ok()
+                .map(|g| g.modules.stock.clone())
+                .unwrap_or_default();
+
+            if !stk_cfg.playback.enabled || stk_cfg.symbols.is_empty() {
                 sleep_interruptible(&stop, 1500);
                 continue;
             }
 
-            let quotes = fetch_quotes_tencent(&symbols)
+            let quotes = fetch_quotes_tencent(&stk_cfg.symbols)
                 .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| fetch_quotes_eastmoney(&symbols));
+                .unwrap_or_else(|| fetch_quotes_eastmoney(&stk_cfg.symbols));
 
             if !quotes.is_empty() {
                 let items: Vec<DisplayItem> = quotes
                     .iter()
-                    .map(|q| build_stock_item(q, &aliases))
+                    .map(|q| build_stock_item(q, &stk_cfg.aliases, false))
                     .collect();
 
                 let snap = ModuleSnapshot {
                     module: ModuleId::Stock,
                     badge: "行情".to_string(),
                     badge_color: ModuleId::Stock.default_badge_color(),
-                    items,
+                    items: items.clone(),
                     has_active_work: false,
                     unread_count: 0,
                     updated_at_ms: get_tick_ms(),
                 };
                 hub.update_snapshot(snap);
-                on_updated();
+
+                // 1. Check volatility alerts for watched symbols
+                let mut alert_items: Vec<DisplayItem> = Vec::new();
+                let now = Instant::now();
+                for q in &quotes {
+                    let prev = prev_pcts.get(&q.symbol).copied();
+                    let triggered = should_trigger_stock_alert(
+                        q,
+                        prev,
+                        &stk_cfg.alert_symbols,
+                        stk_cfg.alert_abs_pct,
+                        stk_cfg.alert_delta_pct,
+                    );
+                    prev_pcts.insert(q.symbol.clone(), q.change_pct);
+
+                    if triggered {
+                        let cooled = last_alert_time
+                            .get(&q.symbol)
+                            .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(90));
+                        if cooled {
+                            last_alert_time.insert(q.symbol.clone(), now);
+                            alert_items.push(build_stock_item(q, &stk_cfg.aliases, true));
+                        }
+                    }
+                }
+
+                if !alert_items.is_empty() {
+                    let first = alert_items[0].clone();
+                    hub.push_interrupt(InterruptEvent {
+                        module: ModuleId::Stock,
+                        badge: "⚡ 异动预警".to_string(),
+                        badge_color: 0xFFD9_2D20,
+                        item: first,
+                        items: alert_items,
+                        duration_secs: stk_cfg.playback.notify_secs,
+                        priority_override: stk_cfg.playback.priority.max(75),
+                        play_sound: false,
+                    });
+                    on_updated();
+                } else if stk_cfg.periodic_interval_secs > 0 {
+                    // 2. Periodic long-interval broadcast (default every 180s = 3 minutes)
+                    let interval = Duration::from_secs(stk_cfg.periodic_interval_secs as u64);
+                    let due_periodic = !seeded_startup || last_periodic.elapsed() >= interval;
+                    if due_periodic {
+                        seeded_startup = true;
+                        last_periodic = now;
+                        if let Some(first) = items.first().cloned() {
+                            hub.push_interrupt(InterruptEvent {
+                                module: ModuleId::Stock,
+                                badge: "📈 行情播报".to_string(),
+                                badge_color: ModuleId::Stock.default_badge_color(),
+                                item: first,
+                                items,
+                                duration_secs: stk_cfg.playback.notify_secs,
+                                priority_override: stk_cfg.playback.priority,
+                                play_sound: false,
+                            });
+                            on_updated();
+                        }
+                    }
+                } else {
+                    on_updated();
+                }
             }
 
             let sleep_s = if is_likely_trading_hour() {
-                refresh_secs.max(3)
+                stk_cfg.refresh_secs.max(5)
             } else {
-                refresh_secs.max(25)
+                stk_cfg.refresh_secs.max(30)
             };
             sleep_interruptible(&stop, (sleep_s as u64) * 1000);
         }
     })
+}
+
+pub fn should_trigger_stock_alert(
+    q: &StockQuote,
+    prev_pct: Option<f64>,
+    alert_symbols: &[String],
+    abs_threshold: f64,
+    delta_threshold: f64,
+) -> bool {
+    if !alert_symbols.is_empty()
+        && !alert_symbols
+            .iter()
+            .any(|s| s.trim().eq_ignore_ascii_case(&q.symbol))
+    {
+        return false;
+    }
+    if abs_threshold > 0.0 && q.change_pct.abs() >= abs_threshold {
+        return true;
+    }
+    if let Some(prev) = prev_pct {
+        if delta_threshold > 0.0 && (q.change_pct - prev).abs() >= delta_threshold {
+            return true;
+        }
+    }
+    false
 }
 
 fn sleep_interruptible(stop: &AtomicBool, total_ms: u64) {
@@ -86,14 +173,17 @@ fn sleep_interruptible(stop: &AtomicBool, total_ms: u64) {
 
 fn is_likely_trading_hour() -> bool {
     let (_, _, _, hour, _, dow) = local_now_ymd_hm();
-    // Covers CN/HK (9:00-16:30) and US (21:00-05:00 Beijing time)
     if dow == 0 || dow == 6 {
         return false;
     }
     (9..=16).contains(&hour) || hour >= 21 || hour <= 5
 }
 
-fn build_stock_item(q: &StockQuote, aliases: &BTreeMap<String, String>) -> DisplayItem {
+fn build_stock_item(
+    q: &StockQuote,
+    aliases: &BTreeMap<String, String>,
+    is_alert: bool,
+) -> DisplayItem {
     let label = aliases
         .get(&q.symbol)
         .filter(|s| !s.trim().is_empty())
@@ -105,19 +195,23 @@ fn build_stock_item(q: &StockQuote, aliases: &BTreeMap<String, String>) -> Displ
     } else if q.change_pct < -0.0001 {
         SpanTone::Negative
     } else {
-        SpanTone::Secondary
+        SpanTone::StockFlat
     };
     let sign = if q.change_pct > 0.0 { "+" } else { "" };
 
+    let mut spans = Vec::with_capacity(4);
+    if is_alert {
+        spans.push(TextSpan::bold("⚡", SpanTone::Warning));
+    }
+    spans.push(TextSpan::bold(format!("{label} "), SpanTone::StockName));
+    spans.push(TextSpan::colored(format!("{:.2} ", q.price), tone));
+    spans.push(TextSpan::bold(format!("{sign}{:.2}%", q.change_pct), tone));
+
     DisplayItem {
         id: q.symbol.clone(),
-        spans: vec![
-            TextSpan::bold(format!("{label} "), SpanTone::Primary),
-            TextSpan::colored(format!("{:.2} ", q.price), tone),
-            TextSpan::bold(format!("{sign}{:.2}%", q.change_pct), tone),
-        ],
+        spans,
         click_process: None,
-        alert: false,
+        alert: is_alert,
     }
 }
 
@@ -135,8 +229,6 @@ fn fetch_quotes_tencent(symbols: &[String]) -> Option<Vec<StockQuote>> {
     Some(parse_tencent_quotes(&body))
 }
 
-/// Parses Tencent Finance `qt.gtimg.cn` semicolon-separated quote lines.
-/// Example: `v_sh000001="1~上证指数~000001~3385.20~3363.65~...~21.55~0.64~...";`
 pub fn parse_tencent_quotes(body: &str) -> Vec<StockQuote> {
     let mut out = Vec::new();
     for raw_line in body.split(';') {
@@ -181,7 +273,6 @@ pub fn parse_tencent_quotes(body: &str) -> Vec<StockQuote> {
     out
 }
 
-/// Fallback EastMoney quote fetcher for A-shares / HK / US.
 fn fetch_quotes_eastmoney(symbols: &[String]) -> Vec<StockQuote> {
     let mut secids = Vec::new();
     let mut sym_map = Vec::new();
@@ -266,5 +357,28 @@ mod tests {
         assert_eq!(parsed[0].name, "上证指数");
         assert!((parsed[0].price - 3385.20).abs() < 0.001);
         assert!((parsed[0].change_pct - 0.64).abs() < 0.001);
+    }
+
+    #[test]
+    fn triggers_volatility_alert_on_threshold_or_delta_for_watched_symbol() {
+        let q = StockQuote {
+            symbol: "usNVDA".into(),
+            name: "英伟达".into(),
+            price: 145.0,
+            change: 3.5,
+            change_pct: 2.45,
+        };
+        assert!(should_trigger_stock_alert(&q, Some(2.4), &["usNVDA".into()], 2.0, 0.5));
+        assert!(!should_trigger_stock_alert(&q, Some(2.4), &["hk00700".into()], 2.0, 0.5));
+        // Delta trigger even below abs threshold
+        let q2 = StockQuote {
+            symbol: "hk00700".into(),
+            name: "腾讯".into(),
+            price: 410.0,
+            change: 4.0,
+            change_pct: 1.1,
+        };
+        assert!(should_trigger_stock_alert(&q2, Some(0.4), &[], 2.0, 0.5));
+        assert!(!should_trigger_stock_alert(&q2, Some(0.9), &[], 2.0, 0.5));
     }
 }

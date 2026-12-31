@@ -223,11 +223,14 @@ unsafe fn paint_bar(st: &mut BarState) {
     }
     let w = st.placement.width.max(120);
     let h = st.placement.height.max(20);
-    st.renderer
+    let drew = st
+        .renderer
         .render(w, h, st.placement.dpi_scale, &st.cfg, &mut st.engine);
+    // Commit either the drawn content or a clean 0-alpha surface when all modules are idle
+    let alpha = if drew { 255 } else { 0 };
     st.renderer
         .surface
-        .commit_to_window(st.hwnd, Some((st.placement.x, st.placement.y)), 255);
+        .commit_to_window(st.hwnd, Some((st.placement.x, st.placement.y)), alpha);
 }
 
 unsafe fn sync_anim_timer(st: &mut BarState) {
@@ -421,7 +424,7 @@ unsafe fn handle_menu_cmd(state_rc: &Rc<RefCell<BarState>>, cmd: u32) {
         CMD_MARK_WECHAT_READ => {
             let mut st = state_rc.borrow_mut();
             st.runtime.wechat_store.mark_all_read(&st.runtime.hub);
-            st.engine.clear_interrupt();
+            st.engine.clear_module_notification(ModuleId::WeChat);
             let snaps = st.runtime.hub.snapshot_all();
             st.engine.sync_snapshots(snaps);
             paint_bar(&mut st);

@@ -1,4 +1,6 @@
-use crate::config::{AppConfig, LayoutMode, ScrollStyle, TransitionStyle};
+use crate::config::{
+    AppConfig, LayoutMode, ModuleDisplayMode, ScrollStyle, TransitionStyle,
+};
 use crate::model::{DisplayItem, InterruptEvent, ModuleId, ModuleSnapshot, SpanTone, TextSpan};
 use std::collections::HashMap;
 
@@ -20,11 +22,8 @@ pub struct SlotState {
     pub marquee_offset_px: f32,
     pub marquee_phase: MarqueePhase,
     pub marquee_pause_sec: f64,
-    /// Last measured full content width (updated by renderer).
     pub last_content_width: f32,
-    /// Last viewport width (updated by renderer).
     pub last_viewport_width: f32,
-    /// Text signature to reset marquee when item text changes.
     pub last_text_sig: u64,
 }
 
@@ -66,14 +65,17 @@ impl SlotState {
 }
 
 #[derive(Debug, Clone)]
-pub struct ActiveInterrupt {
+pub struct TimedNotification {
     pub event: InterruptEvent,
+    pub priority: u32,
     pub remaining_sec: f64,
     pub marquee_offset_px: f32,
     pub marquee_phase: MarqueePhase,
     pub marquee_pause_sec: f64,
     pub last_content_width: f32,
     pub last_viewport_width: f32,
+    pub item_index: usize,
+    pub item_elapsed_sec: f64,
 }
 
 /// Resolved visual frame for a single display slot.
@@ -98,7 +100,10 @@ pub struct ResolvedSlotFrame {
 pub struct DisplayEngine {
     pub snapshots: HashMap<ModuleId, ModuleSnapshot>,
     pub slots: Vec<SlotState>,
-    pub active_interrupt: Option<ActiveInterrupt>,
+    /// Priority-arbitrated timed event notifications keyed by ModuleId.
+    pub notifications: HashMap<ModuleId, TimedNotification>,
+    /// Optional temporary user override (mouse wheel / right-click jump).
+    pub manual_override: Option<(ModuleId, f64)>,
     pub manual_paused: bool,
     pub hovered: bool,
     pub clock_sec: f64,
@@ -113,7 +118,8 @@ impl DisplayEngine {
         let mut engine = Self {
             snapshots,
             slots: Vec::new(),
-            active_interrupt: None,
+            notifications: HashMap::new(),
+            manual_override: None,
             manual_paused: false,
             hovered: false,
             clock_sec: 0.0,
@@ -138,10 +144,7 @@ impl DisplayEngine {
             let m = if i == 0 && cfg.bar.layout_mode == LayoutMode::MultiSlot {
                 default_first
             } else {
-                ordered
-                    .get(i)
-                    .copied()
-                    .unwrap_or(ModuleId::Lyrics)
+                ordered.get(i).copied().unwrap_or(ModuleId::Lyrics)
             };
             self.slots.push(SlotState::new(m));
         }
@@ -153,30 +156,50 @@ impl DisplayEngine {
 
     pub fn push_interrupt(&mut self, ev: InterruptEvent, cfg: &AppConfig) {
         let pb = cfg.playback(ev.module);
-        if !pb.enabled || !pb.interrupt_on_event {
+        if !pb.enabled {
+            return;
+        }
+        if !pb.interrupt_on_event && pb.display_mode != ModuleDisplayMode::EventOnly {
             return;
         }
         let dur = if ev.duration_secs > 0 {
             ev.duration_secs
         } else {
-            pb.interrupt_secs
+            pb.notify_secs
         };
         if dur == 0 {
             return;
         }
-        self.active_interrupt = Some(ActiveInterrupt {
-            event: ev,
-            remaining_sec: dur as f64,
-            marquee_offset_px: 0.0,
-            marquee_phase: MarqueePhase::StartPause,
-            marquee_pause_sec: 0.0,
-            last_content_width: 0.0,
-            last_viewport_width: 0.0,
-        });
+        let prio = if ev.priority_override > 0 {
+            ev.priority_override
+        } else {
+            pb.priority
+        };
+        self.notifications.insert(
+            ev.module,
+            TimedNotification {
+                event: ev,
+                priority: prio,
+                remaining_sec: dur as f64,
+                marquee_offset_px: 0.0,
+                marquee_phase: MarqueePhase::StartPause,
+                marquee_pause_sec: 0.0,
+                last_content_width: 0.0,
+                last_viewport_width: 0.0,
+                item_index: 0,
+                item_elapsed_sec: 0.0,
+            },
+        );
     }
 
     pub fn clear_interrupt(&mut self) {
-        self.active_interrupt = None;
+        if let Some(top_mod) = self.top_notification_module() {
+            self.notifications.remove(&top_mod);
+        }
+    }
+
+    pub fn clear_module_notification(&mut self, module: ModuleId) {
+        self.notifications.remove(&module);
     }
 
     pub fn toggle_manual_pause(&mut self) -> bool {
@@ -184,8 +207,17 @@ impl DisplayEngine {
         self.manual_paused
     }
 
-    /// Returns eligible modules in configured order for carousel slot `slot_idx`.
-    pub fn carousel_candidates(&self, cfg: &AppConfig, slot_idx: usize) -> Vec<ModuleId> {
+    /// Returns the highest-priority active timed notification's ModuleId (if any).
+    fn top_notification_module(&self) -> Option<ModuleId> {
+        self.notifications
+            .iter()
+            .max_by_key(|(_, n)| (n.priority, (n.remaining_sec * 10.0) as i64))
+            .map(|(m, _)| *m)
+    }
+
+    /// Returns the highest-priority persistent (`AlwaysWhenActive` or `Carousel`) modules
+    /// that currently have displayable content.
+    pub fn eligible_persistent_modules(&self, cfg: &AppConfig, slot_idx: usize) -> Vec<ModuleId> {
         let pinned = if cfg.bar.layout_mode == LayoutMode::MultiSlot {
             cfg.bar.pinned_slot0
         } else {
@@ -193,66 +225,105 @@ impl DisplayEngine {
         };
         if slot_idx == 0 {
             if let Some(p) = pinned {
-                if cfg.playback(p).enabled {
+                if cfg.playback(p).enabled && self.is_persistent_ready(p, cfg) {
                     return vec![p];
                 }
             }
         }
 
-        let mut list = Vec::new();
+        let mut active: Vec<(ModuleId, u32, u32)> = Vec::new();
         for m in cfg.ordered_modules() {
             if Some(m) == pinned && slot_idx > 0 {
                 continue;
             }
             let pb = cfg.playback(m);
-            if !pb.enabled || !pb.include_in_carousel {
+            if !pb.enabled {
                 continue;
             }
-            let is_empty = self.snapshots.get(&m).is_none_or(|s| s.is_empty());
-            if pb.skip_when_empty && is_empty {
+            if !self.is_persistent_ready(m, cfg) {
                 continue;
             }
-            list.push(m);
+            active.push((m, pb.priority, pb.order));
         }
 
-        // If every enabled module was skipped due to empty, fall back to any enabled module
-        // so the bar shows a friendly idle indicator rather than going blank.
-        if list.is_empty() {
-            for m in cfg.ordered_modules() {
-                if cfg.playback(m).enabled {
-                    list.push(m);
-                }
+        if active.is_empty() {
+            return Vec::new();
+        }
+
+        // Priority arbitration: if any AlwaysWhenActive module has higher priority than others,
+        // keep only the top priority tier! Modules with equal priority (or Carousel modules at top tier)
+        // rotate among themselves smoothly.
+        let max_prio = active.iter().map(|(_, p, _)| *p).max().unwrap_or(0);
+        let mut winners: Vec<ModuleId> = active
+            .into_iter()
+            .filter(|(_, p, _)| *p == max_prio)
+            .map(|(m, _, _)| m)
+            .collect();
+
+        // Keep configured order for equal-priority tie-breaking
+        winners.sort_by_key(|m| cfg.playback(*m).order);
+        winners
+    }
+
+    fn is_persistent_ready(&self, m: ModuleId, cfg: &AppConfig) -> bool {
+        let pb = cfg.playback(m);
+        let is_empty = self.snapshots.get(&m).is_none_or(|s| s.is_empty());
+        match pb.display_mode {
+            ModuleDisplayMode::EventOnly => false,
+            ModuleDisplayMode::AlwaysWhenActive => !is_empty,
+            ModuleDisplayMode::Carousel => pb.include_in_carousel && (!pb.skip_when_empty || !is_empty),
+        }
+    }
+
+    /// Returns true if nothing is currently notifying AND no persistent module has content
+    /// (and no manual override is active).
+    pub fn is_all_idle(&self, cfg: &AppConfig) -> bool {
+        if self.manual_override.is_some() {
+            return false;
+        }
+        if !self.notifications.is_empty() {
+            return false;
+        }
+        for i in 0..self.slots.len().max(1) {
+            if !self.eligible_persistent_modules(cfg, i).is_empty() {
+                return false;
             }
         }
-        list
+        true
     }
 
     pub fn step_module(&mut self, cfg: &AppConfig, delta: isize) {
-        self.active_interrupt = None;
+        self.notifications.clear();
+        let enabled_all: Vec<ModuleId> = cfg
+            .ordered_modules()
+            .into_iter()
+            .filter(|m| cfg.playback(*m).enabled)
+            .collect();
+        if enabled_all.is_empty() || self.slots.is_empty() {
+            return;
+        }
         let slot_idx = if cfg.bar.layout_mode == LayoutMode::MultiSlot && self.slots.len() > 1 {
             1
         } else {
             0
         };
-        let candidates = self.carousel_candidates(cfg, slot_idx);
-        if candidates.is_empty() || self.slots.is_empty() {
-            return;
-        }
-        let slot = &mut self.slots[slot_idx];
-        let cur_pos = candidates
-            .iter()
-            .position(|&m| m == slot.current_module)
-            .unwrap_or(0) as isize;
-        let len = candidates.len() as isize;
-        let next_pos = (cur_pos + delta).rem_euclid(len) as usize;
-        slot.switch_to(candidates[next_pos]);
+        let cur = self
+            .manual_override
+            .map(|(m, _)| m)
+            .unwrap_or(self.slots[slot_idx].current_module);
+        let cur_pos = enabled_all.iter().position(|&m| m == cur).unwrap_or(0) as isize;
+        let next_pos = (cur_pos + delta).rem_euclid(enabled_all.len() as isize) as usize;
+        let next = enabled_all[next_pos];
+        self.slots[slot_idx].switch_to(next);
+        self.manual_override = Some((next, 12.0));
     }
 
     pub fn jump_to_module(&mut self, module: ModuleId) {
-        self.active_interrupt = None;
+        self.notifications.clear();
         if let Some(slot) = self.slots.first_mut() {
             slot.switch_to(module);
         }
+        self.manual_override = Some((module, 15.0));
     }
 
     pub fn step_item_in_slot(&mut self, slot_idx: usize) {
@@ -269,8 +340,6 @@ impl DisplayEngine {
         }
     }
 
-    /// Advances timers, transitions, carousel switching, and marquee offsets by `dt` seconds.
-    /// Returns `true` if the UI needs to repaint on this tick.
     #[cfg(test)]
     pub fn tick(&mut self, dt: f64, cfg: &AppConfig) -> bool {
         self.tick_scaled(dt, 1.0, cfg)
@@ -283,28 +352,77 @@ impl DisplayEngine {
         let paused = self.manual_paused || (self.hovered && cfg.bar.pause_on_hover);
         let mut dirty = false;
 
-        // 1. Handle active priority interrupt first
-        if let Some(ref mut intr) = self.active_interrupt {
-            dirty = true; // pulse badge / marquee
+        // 0. Expire manual override timer
+        if let Some((m, rem)) = self.manual_override {
             if !paused {
-                intr.remaining_sec -= dt;
-                let pb = cfg.playback(intr.event.module);
-                if pb.marquee_enabled && intr.last_content_width > intr.last_viewport_width + 2.0 * s {
-                    advance_marquee(
-                        dt,
-                        intr.last_content_width - intr.last_viewport_width,
-                        pb.marquee_speed_px_s * s,
-                        pb.marquee_pause_ms as f64 / 1000.0,
-                        false,
-                        &mut intr.marquee_offset_px,
-                        &mut intr.marquee_phase,
-                        &mut intr.marquee_pause_sec,
-                    );
+                let nrem = rem - dt;
+                if nrem <= 0.0 {
+                    self.manual_override = None;
+                    dirty = true;
+                } else {
+                    self.manual_override = Some((m, nrem));
                 }
             }
-            if intr.remaining_sec <= 0.0 {
-                self.active_interrupt = None;
+        }
+
+        // 1. Tick all active timed notifications and prune expired ones
+        if !self.notifications.is_empty() {
+            let top_mod = self.top_notification_module();
+            let mut expired = Vec::new();
+            for (&m, n) in self.notifications.iter_mut() {
+                if !paused {
+                    n.remaining_sec -= dt;
+                }
+                if n.remaining_sec <= 0.0 {
+                    expired.push(m);
+                } else if Some(m) == top_mod {
+                    dirty = true;
+                    if !paused {
+                        let pb = cfg.playback(m);
+                        let is_continuous = pb.scroll_style == ScrollStyle::ContinuousTicker
+                            && !n.event.items.is_empty();
+                        if pb.marquee_enabled
+                            && pb.scroll_style != ScrollStyle::StaticEllipsis
+                            && (is_continuous && n.last_content_width > 20.0 * s
+                                || n.last_content_width > n.last_viewport_width + 2.0 * s)
+                        {
+                            let overflow = if is_continuous {
+                                n.last_content_width + 36.0 * s
+                            } else {
+                                (n.last_content_width - n.last_viewport_width).max(0.0)
+                            };
+                            advance_marquee(
+                                dt,
+                                overflow,
+                                pb.marquee_speed_px_s * s,
+                                pb.marquee_pause_ms as f64 / 1000.0,
+                                is_continuous,
+                                &mut n.marquee_offset_px,
+                                &mut n.marquee_phase,
+                                &mut n.marquee_pause_sec,
+                            );
+                        }
+                        if !is_continuous && n.event.items.len() > 1 {
+                            n.item_elapsed_sec += dt;
+                            if n.item_elapsed_sec >= pb.item_cycle_secs as f64 {
+                                n.item_elapsed_sec = 0.0;
+                                n.item_index = (n.item_index + 1) % n.event.items.len();
+                                n.marquee_offset_px = 0.0;
+                                n.marquee_phase = MarqueePhase::StartPause;
+                                n.marquee_pause_sec = 0.0;
+                            }
+                        }
+                    }
+                }
             }
+            for m in expired {
+                self.notifications.remove(&m);
+                dirty = true;
+            }
+        }
+
+        // If a timed notification outranks persistent modules, return early after updating it
+        if self.winning_notification(cfg).is_some() {
             return dirty;
         }
 
@@ -320,12 +438,19 @@ impl DisplayEngine {
 
         let trans_sec = (cfg.scroll.transition_ms as f64 / 1000.0).max(0.001);
 
-        // 3. Advance each slot independently
+        // 3. Advance persistent slots
         for slot_idx in 0..self.slots.len() {
-            let candidates = self.carousel_candidates(cfg, slot_idx);
-            let slot = &mut self.slots[slot_idx];
+            let candidates = if let Some((ov_m, _)) = self.manual_override {
+                if slot_idx == 0 {
+                    vec![ov_m]
+                } else {
+                    self.eligible_persistent_modules(cfg, slot_idx)
+                }
+            } else {
+                self.eligible_persistent_modules(cfg, slot_idx)
+            };
 
-            // Advance transition animation even if hovered
+            let slot = &mut self.slots[slot_idx];
             if slot.transition_elapsed_sec < trans_sec {
                 slot.transition_elapsed_sec += dt;
                 dirty = true;
@@ -335,8 +460,6 @@ impl DisplayEngine {
                 continue;
             }
 
-            // If current module is no longer eligible (e.g., music stopped & skip_when_empty),
-            // switch immediately to first eligible module.
             if !candidates.contains(&slot.current_module) {
                 slot.switch_to(candidates[0]);
                 dirty = true;
@@ -350,7 +473,6 @@ impl DisplayEngine {
                 slot.item_index = 0;
             }
 
-            // Active status dot breathing animation
             if snap.is_some_and(|s| s.has_active_work || s.unread_count > 0) {
                 dirty = true;
             }
@@ -359,7 +481,6 @@ impl DisplayEngine {
                 continue;
             }
 
-            // Advance per-module marquee scrolling
             let is_continuous = pb.scroll_style == ScrollStyle::ContinuousTicker;
             let should_scroll = pb.marquee_enabled
                 && pb.scroll_style != ScrollStyle::StaticEllipsis
@@ -388,7 +509,6 @@ impl DisplayEngine {
                 dirty = true;
             }
 
-            // Advance sub-item cycle when not in ContinuousTicker mode
             if !is_continuous && item_count > 1 {
                 slot.item_elapsed_sec += dt;
                 if slot.item_elapsed_sec >= pb.item_cycle_secs as f64 {
@@ -399,7 +519,6 @@ impl DisplayEngine {
                 }
             }
 
-            // Advance carousel dwell timer
             let allow_carousel = cfg.scroll.carousel_enabled && candidates.len() > 1;
             if allow_carousel {
                 slot.dwell_elapsed_sec += dt;
@@ -418,8 +537,31 @@ impl DisplayEngine {
         dirty
     }
 
+    /// Returns the winning active timed notification ONLY if its priority >= highest active
+    /// persistent module priority.
+    fn winning_notification(&self, cfg: &AppConfig) -> Option<&TimedNotification> {
+        let top_mod = self.top_notification_module()?;
+        let top_n = self.notifications.get(&top_mod)?;
+
+        let max_persist_prio = self
+            .eligible_persistent_modules(cfg, 0)
+            .into_iter()
+            .map(|m| cfg.playback(m).priority)
+            .max()
+            .unwrap_or(0);
+
+        if top_n.priority >= max_persist_prio {
+            Some(top_n)
+        } else {
+            None
+        }
+    }
+
     pub fn needs_animation_timer(&self, cfg: &AppConfig) -> bool {
-        if self.active_interrupt.is_some() {
+        if self.is_all_idle(cfg) {
+            return false;
+        }
+        if self.winning_notification(cfg).is_some() {
             return true;
         }
         let trans_sec = cfg.scroll.transition_ms as f64 / 1000.0;
@@ -444,7 +586,6 @@ impl DisplayEngine {
         false
     }
 
-    /// Updates measured pixel widths from renderer and resets marquee if rendered text changed.
     pub fn report_slot_metrics(
         &mut self,
         slot_idx: usize,
@@ -454,9 +595,11 @@ impl DisplayEngine {
         is_interrupt: bool,
     ) {
         if is_interrupt {
-            if let Some(ref mut intr) = self.active_interrupt {
-                intr.last_content_width = content_width;
-                intr.last_viewport_width = viewport_width;
+            if let Some(top_mod) = self.top_notification_module() {
+                if let Some(n) = self.notifications.get_mut(&top_mod) {
+                    n.last_content_width = content_width;
+                    n.last_viewport_width = viewport_width;
+                }
             }
             return;
         }
@@ -473,14 +616,45 @@ impl DisplayEngine {
     pub fn resolve_frames(&self, cfg: &AppConfig) -> Vec<ResolvedSlotFrame> {
         let pulse = ((self.clock_sec * 3.6).sin() * 0.5 + 0.5) as f32;
 
-        if let Some(ref intr) = self.active_interrupt {
+        // 1. Highest-priority timed notification wins if priority >= persistent modules
+        if let Some(intr) = self.winning_notification(cfg) {
             let pb = cfg.playback(intr.event.module);
+            let (spans, scroll_style, ticker_loop, click_proc) = if !intr.event.items.is_empty() {
+                if pb.scroll_style == ScrollStyle::ContinuousTicker {
+                    let mut merged = Vec::new();
+                    for (idx, it) in intr.event.items.iter().enumerate() {
+                        if idx > 0 {
+                            merged.push(TextSpan::secondary("   ·   "));
+                        }
+                        merged.extend(it.spans.iter().cloned());
+                    }
+                    let cp = intr.event.items.first().and_then(|i| i.click_process.clone());
+                    (merged, ScrollStyle::ContinuousTicker, true, cp)
+                } else {
+                    let idx = intr.item_index.min(intr.event.items.len() - 1);
+                    let it = &intr.event.items[idx];
+                    (
+                        it.spans.clone(),
+                        pb.scroll_style,
+                        false,
+                        it.click_process.clone(),
+                    )
+                }
+            } else {
+                (
+                    intr.event.item.spans.clone(),
+                    ScrollStyle::MarqueeIfOverflow,
+                    false,
+                    intr.event.item.click_process.clone(),
+                )
+            };
+
             return vec![ResolvedSlotFrame {
                 module: intr.event.module,
                 badge: intr.event.badge.clone(),
                 badge_color: intr.event.badge_color,
-                spans: intr.event.item.spans.clone(),
-                scroll_style: ScrollStyle::MarqueeIfOverflow,
+                spans,
+                scroll_style,
                 marquee_enabled: pb.marquee_enabled,
                 marquee_offset_px: intr.marquee_offset_px,
                 transition_progress: 1.0,
@@ -488,23 +662,51 @@ impl DisplayEngine {
                 is_interrupt: true,
                 pulse_phase: pulse,
                 active_dot: true,
-                click_process: intr.event.item.click_process.clone(),
-                ticker_loop_width_hint: false,
+                click_process: click_proc,
+                ticker_loop_width_hint: ticker_loop,
             }];
         }
 
+        // 2. If completely idle and hide_when_idle is true, return empty frames (hides bar cleanly!)
+        if self.is_all_idle(cfg) && cfg.bar.hide_when_idle {
+            return Vec::new();
+        }
+
+        // 3. Persistent / manual override slots
         let trans_sec = (cfg.scroll.transition_ms as f64 / 1000.0).max(0.001);
         let mut out = Vec::with_capacity(self.slots.len());
-        for slot in &self.slots {
-            let pb = cfg.playback(slot.current_module);
-            let snap = self.snapshots.get(&slot.current_module);
+        for (slot_idx, slot) in self.slots.iter().enumerate() {
+            let candidates = if let Some((ov_m, _)) = self.manual_override {
+                if slot_idx == 0 {
+                    vec![ov_m]
+                } else {
+                    self.eligible_persistent_modules(cfg, slot_idx)
+                }
+            } else {
+                self.eligible_persistent_modules(cfg, slot_idx)
+            };
+
+            if candidates.is_empty() && cfg.bar.hide_when_idle {
+                continue;
+            }
+
+            let active_mod = if candidates.contains(&slot.current_module) {
+                slot.current_module
+            } else if let Some(&first) = candidates.first() {
+                first
+            } else {
+                slot.current_module
+            };
+
+            let pb = cfg.playback(active_mod);
+            let snap = self.snapshots.get(&active_mod);
             let (badge, badge_color, spans, active_dot, click_process, ticker_loop) =
                 if let Some(s) = snap {
                     if s.items.is_empty() {
                         (
                             s.badge.clone(),
                             s.badge_color,
-                            vec![TextSpan::secondary(idle_placeholder(slot.current_module))],
+                            vec![TextSpan::secondary(idle_placeholder(active_mod))],
                             false,
                             None,
                             false,
@@ -540,9 +742,9 @@ impl DisplayEngine {
                     }
                 } else {
                     (
-                        slot.current_module.badge_label().to_string(),
-                        slot.current_module.default_badge_color(),
-                        vec![TextSpan::secondary(idle_placeholder(slot.current_module))],
+                        active_mod.badge_label().to_string(),
+                        active_mod.default_badge_color(),
+                        vec![TextSpan::secondary(idle_placeholder(active_mod))],
                         false,
                         None,
                         false,
@@ -556,7 +758,7 @@ impl DisplayEngine {
             };
 
             out.push(ResolvedSlotFrame {
-                module: slot.current_module,
+                module: active_mod,
                 badge,
                 badge_color,
                 spans,
@@ -579,10 +781,10 @@ impl DisplayEngine {
 fn idle_placeholder(module: ModuleId) -> &'static str {
     match module {
         ModuleId::Lyrics => "网易云未在播放",
-        ModuleId::Stock => "等待行情刷新...",
+        ModuleId::Stock => "等待行情预警 / 定时播报...",
         ModuleId::AiTasks => "AI 工具空闲",
         ModuleId::WeChat => "暂无微信新消息",
-        ModuleId::Todo => "暂无待办事项 (右键新增)",
+        ModuleId::Todo => "暂无到期提醒",
     }
 }
 
@@ -652,6 +854,8 @@ pub fn hash_spans(spans: &[TextSpan]) -> u64 {
             SpanTone::Positive => 4,
             SpanTone::Negative => 5,
             SpanTone::Warning => 6,
+            SpanTone::StockName => 7,
+            SpanTone::StockFlat => 8,
             SpanTone::Custom(c) => (c & 0xFF) as u8,
         };
         h ^= tone_tag as u64;
@@ -682,42 +886,26 @@ mod tests {
     }
 
     #[test]
-    fn carousel_skips_empty_and_respects_per_module_dwell() {
-        let mut cfg = AppConfig::default();
-        cfg.modules.lyrics.playback.dwell_secs = 5;
-        cfg.modules.stock.playback.dwell_secs = 3;
-        cfg.modules.todo.playback.skip_when_empty = true;
-
+    fn priority_engine_prefers_ai_over_lyrics_and_wechat_over_all() {
+        let cfg = AppConfig::default();
         let mut engine = DisplayEngine::new(&cfg);
         let mut snaps = HashMap::new();
         for m in ModuleId::ALL {
             snaps.insert(m, ModuleSnapshot::empty(m));
         }
-        snaps.insert(ModuleId::Lyrics, make_snap(ModuleId::Lyrics, "歌词行1"));
-        snaps.insert(ModuleId::Stock, make_snap(ModuleId::Stock, "上证 3380"));
-        engine.sync_snapshots(snaps);
-
-        // First tick stabilizes on Lyrics
+        // Only lyrics playing -> shows Lyrics (priority 50)
+        snaps.insert(ModuleId::Lyrics, make_snap(ModuleId::Lyrics, "正在播放歌词"));
+        engine.sync_snapshots(snaps.clone());
         engine.tick(0.1, &cfg);
-        assert_eq!(engine.slots[0].current_module, ModuleId::Lyrics);
+        assert_eq!(engine.resolve_frames(&cfg)[0].module, ModuleId::Lyrics);
 
-        // After 5 seconds total dwell, switches to Stock (skipping empty AI/WeChat/Todo)
-        for _ in 0..25 {
-            engine.tick(0.2, &cfg);
-        }
-        assert_eq!(engine.slots[0].current_module, ModuleId::Stock);
+        // AI task starts (priority 80 > 50) -> AI takes over automatically
+        snaps.insert(ModuleId::AiTasks, make_snap(ModuleId::AiTasks, "思考中..."));
+        engine.sync_snapshots(snaps);
+        engine.tick(0.1, &cfg);
+        assert_eq!(engine.resolve_frames(&cfg)[0].module, ModuleId::AiTasks);
 
-        // After 3 seconds on Stock, wraps back to Lyrics
-        for _ in 0..16 {
-            engine.tick(0.2, &cfg);
-        }
-        assert_eq!(engine.slots[0].current_module, ModuleId::Lyrics);
-    }
-
-    #[test]
-    fn interrupt_preempts_carousel_and_resumes_after_timeout() {
-        let cfg = AppConfig::default();
-        let mut engine = DisplayEngine::new(&cfg);
+        // WeChat event arrives (priority 95 > 80) -> preempts AI for 2s then resumes AI
         engine.push_interrupt(
             InterruptEvent {
                 module: ModuleId::WeChat,
@@ -729,21 +917,54 @@ mod tests {
                     click_process: Some("Weixin".into()),
                     alert: true,
                 },
+                items: Vec::new(),
                 duration_secs: 2,
+                priority_override: 0,
                 play_sound: false,
             },
             &cfg,
         );
+        assert_eq!(engine.resolve_frames(&cfg)[0].module, ModuleId::WeChat);
 
-        let frames = engine.resolve_frames(&cfg);
-        assert_eq!(frames.len(), 1);
-        assert!(frames[0].is_interrupt);
-        assert_eq!(frames[0].module, ModuleId::WeChat);
-
-        for _ in 0..11 {
+        for _ in 0..12 {
             engine.tick(0.2, &cfg);
         }
-        assert!(engine.active_interrupt.is_none());
+        assert_eq!(engine.resolve_frames(&cfg)[0].module, ModuleId::AiTasks);
+    }
+
+    #[test]
+    fn hides_completely_when_all_modules_are_idle() {
+        let cfg = AppConfig::default();
+        let engine = DisplayEngine::new(&cfg);
+        assert!(engine.is_all_idle(&cfg));
+        assert!(engine.resolve_frames(&cfg).is_empty());
+    }
+
+    #[test]
+    fn equal_priority_carousel_rotates_by_dwell_secs() {
+        let mut cfg = AppConfig::default();
+        cfg.modules.lyrics.playback.priority = 60;
+        cfg.modules.lyrics.playback.display_mode = ModuleDisplayMode::Carousel;
+        cfg.modules.lyrics.playback.dwell_secs = 4;
+        cfg.modules.stock.playback.priority = 60;
+        cfg.modules.stock.playback.display_mode = ModuleDisplayMode::Carousel;
+        cfg.modules.stock.playback.dwell_secs = 3;
+
+        let mut engine = DisplayEngine::new(&cfg);
+        let mut snaps = HashMap::new();
+        for m in ModuleId::ALL {
+            snaps.insert(m, ModuleSnapshot::empty(m));
+        }
+        snaps.insert(ModuleId::Lyrics, make_snap(ModuleId::Lyrics, "歌词1"));
+        snaps.insert(ModuleId::Stock, make_snap(ModuleId::Stock, "上证 3380"));
+        engine.sync_snapshots(snaps);
+
+        engine.tick(0.1, &cfg);
+        assert_eq!(engine.slots[0].current_module, ModuleId::Lyrics);
+        for _ in 0..22 {
+            engine.tick(0.2, &cfg);
+        }
+        assert_eq!(engine.slots[0].current_module, ModuleId::Stock);
     }
 
     #[test]
@@ -765,7 +986,6 @@ mod tests {
         engine.sync_snapshots(snaps);
         engine.report_slot_metrics(0, 300.0, 200.0, 12345, false);
 
-        // Pass initial pause (0.2s) then scroll 1.0s at 50px/s -> ~50px
         engine.tick(0.25, &cfg);
         engine.tick(0.25, &cfg);
         engine.tick(0.25, &cfg);

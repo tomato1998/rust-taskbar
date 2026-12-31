@@ -199,11 +199,17 @@ impl TodoStore {
     pub fn check_due_and_refresh(&self, hub: &StateHub) -> bool {
         let now_tuple = local_now_ymd_hm();
         let now_ep = epoch_secs();
-        let (play_sound, intr_secs) = self
+        let (play_sound, intr_secs, remind_before) = self
             .cfg
             .read()
-            .map(|c| (c.modules.todo.play_sound_on_due, c.modules.todo.playback.interrupt_secs))
-            .unwrap_or((true, 15));
+            .map(|c| {
+                (
+                    c.modules.todo.play_sound_on_due,
+                    c.modules.todo.playback.notify_secs,
+                    c.modules.todo.remind_before_mins,
+                )
+            })
+            .unwrap_or((true, 20, 5));
 
         let mut triggered = false;
         let list = self.list_all();
@@ -214,11 +220,17 @@ impl TodoStore {
             if item.snoozed_until_epoch > now_ep {
                 continue;
             }
-            if is_due_now(&item.due_at, now_tuple) {
+            let due = is_due_now(&item.due_at, now_tuple);
+            let approaching = !due
+                && remind_before > 0
+                && is_within_remind_window(&item.due_at, now_tuple, remind_before);
+
+            if due {
+                let key = format!("due::{}", item.id);
                 let first_time = self
                     .notified_ids
                     .write()
-                    .map(|mut s| s.insert(item.id.clone()))
+                    .map(|mut s| s.insert(key))
                     .unwrap_or(false);
                 if first_time {
                     triggered = true;
@@ -230,8 +242,30 @@ impl TodoStore {
                         badge: "⏰ 待办到期".to_string(),
                         badge_color: 0xFFEF_4444,
                         item: format_todo_display(item, true),
+                        items: Vec::new(),
                         duration_secs: intr_secs,
+                        priority_override: 0,
                         play_sound,
+                    });
+                }
+            } else if approaching {
+                let key = format!("pre::{}", item.id);
+                let first_time = self
+                    .notified_ids
+                    .write()
+                    .map(|mut s| s.insert(key))
+                    .unwrap_or(false);
+                if first_time {
+                    triggered = true;
+                    hub.push_interrupt(InterruptEvent {
+                        module: ModuleId::Todo,
+                        badge: "⏰ 即将到期".to_string(),
+                        badge_color: 0xFFF5_9E0B,
+                        item: format_todo_display(item, false),
+                        items: Vec::new(),
+                        duration_secs: intr_secs,
+                        priority_override: 0,
+                        play_sound: false,
                     });
                 }
             }
@@ -242,17 +276,34 @@ impl TodoStore {
     }
 
     pub fn refresh_snapshot(&self, hub: &StateHub) {
-        let show_completed = self
+        let (show_completed, remind_before, event_only) = self
             .cfg
             .read()
-            .map(|c| c.modules.todo.show_completed)
-            .unwrap_or(false);
+            .map(|c| {
+                (
+                    c.modules.todo.show_completed,
+                    c.modules.todo.remind_before_mins,
+                    c.modules.todo.playback.display_mode
+                        == crate::config::ModuleDisplayMode::EventOnly,
+                )
+            })
+            .unwrap_or((false, 5, true));
         let now_tuple = local_now_ymd_hm();
         let now_ep = epoch_secs();
 
         let mut list = self.list_all();
         if !show_completed {
             list.retain(|t| !t.done);
+        }
+        // In EventOnly mode, only surface todos that actually need reminding right now
+        if event_only {
+            list.retain(|t| {
+                !t.done
+                    && t.snoozed_until_epoch <= now_ep
+                    && (is_due_now(&t.due_at, now_tuple)
+                        || (remind_before > 0
+                            && is_within_remind_window(&t.due_at, now_tuple, remind_before)))
+            });
         }
 
         // Due items first, then high priority, then earliest due_at
@@ -377,6 +428,38 @@ pub fn is_due_now(due_at: &str, now: (i32, u32, u32, u32, u32, u32)) -> bool {
         (ny, nm, nd, nh, nmin) >= (y, m, d, h, min)
     } else if let Some((h, min)) = parse_hm(trimmed) {
         (nh, nmin) >= (h, min)
+    } else {
+        false
+    }
+}
+
+/// Returns true when `due_at` is strictly in the future by at most `window_mins` minutes.
+pub fn is_within_remind_window(
+    due_at: &str,
+    now: (i32, u32, u32, u32, u32, u32),
+    window_mins: u32,
+) -> bool {
+    let trimmed = due_at.trim();
+    if trimmed.is_empty() || window_mins == 0 {
+        return false;
+    }
+    let (ny, nm, nd, nh, nmin, _) = now;
+    let now_total = (nh * 60 + nmin) as i32;
+    if let Some((date_part, time_part)) = trimmed.split_once(' ') {
+        let Some((y, m, d)) = parse_ymd(date_part) else {
+            return false;
+        };
+        if (y, m, d) != (ny, nm, nd) {
+            return false;
+        }
+        let Some((h, min)) = parse_hm(time_part) else {
+            return false;
+        };
+        let diff = (h * 60 + min) as i32 - now_total;
+        diff > 0 && diff <= window_mins as i32
+    } else if let Some((h, min)) = parse_hm(trimmed) {
+        let diff = (h * 60 + min) as i32 - now_total;
+        diff > 0 && diff <= window_mins as i32
     } else {
         false
     }
