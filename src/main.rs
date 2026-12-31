@@ -16,6 +16,7 @@ mod smtc;
 mod sqlite_ro;
 mod taskbar;
 mod tray;
+mod uia_wechat;
 mod win_util;
 mod window;
 

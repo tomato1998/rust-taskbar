@@ -326,6 +326,76 @@ fn pick_best_player_window_title(candidates: &[(String, String)]) -> Option<Stri
         .map(|(_, t)| t.clone())
 }
 
+/// Finds the first top-level window HWND belonging to `proc_name_exact` (including hidden/minimized),
+/// strongly preferring `preferred_class` when non-empty.
+pub fn find_process_window_hwnd_any(proc_name_exact: &str, preferred_class: &str) -> Option<HWND> {
+    struct Ctx {
+        needle: String,
+        pref_cls: String,
+        exact_hit: HWND,
+        fallback_hit: HWND,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        let ctx = &mut *(lparam as *mut Ctx);
+        if let Some(pname) = get_process_name(pid) {
+            if pname.eq_ignore_ascii_case(&ctx.needle) {
+                let mut cls_buf = [0u16; 128];
+                let clen = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+                let cls = if clen > 0 {
+                    from_wide(&cls_buf[..clen as usize])
+                } else {
+                    String::new()
+                };
+                if !ctx.pref_cls.is_empty() && cls.eq_ignore_ascii_case(&ctx.pref_cls) {
+                    ctx.exact_hit = hwnd;
+                    return 0;
+                }
+                if ctx.fallback_hit.is_null() {
+                    let mut tb = [0u16; 64];
+                    if GetWindowTextW(hwnd, tb.as_mut_ptr(), tb.len() as i32) > 0 {
+                        ctx.fallback_hit = hwnd;
+                    }
+                }
+            }
+        }
+        1
+    }
+
+    let mut ctx = Ctx {
+        needle: proc_name_exact.to_string(),
+        pref_cls: preferred_class.to_string(),
+        exact_hit: ptr::null_mut(),
+        fallback_hit: ptr::null_mut(),
+    };
+    unsafe {
+        EnumWindows(Some(enum_cb), &mut ctx as *mut _ as LPARAM);
+    }
+    if !ctx.exact_hit.is_null() {
+        Some(ctx.exact_hit)
+    } else if !ctx.fallback_hit.is_null() {
+        Some(ctx.fallback_hit)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` if the current foreground window belongs to `proc_name_exact`.
+pub fn is_foreground_process(proc_name_exact: &str) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, &mut pid);
+        get_process_name(pid)
+            .is_some_and(|p| p.eq_ignore_ascii_case(proc_name_exact))
+    }
+}
+
 pub fn get_process_name(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;

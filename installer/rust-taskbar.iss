@@ -1,5 +1,5 @@
 #define MyAppName "RustTaskbar"
-#define MyAppVersion "0.3.1"
+#define MyAppVersion "0.3.2"
 #define MyAppPublisher "tomato"
 #define MyAppURL "https://github.com/tomato1998/rust-taskbar"
 #define MyAppExeName "rust-taskbar.exe"

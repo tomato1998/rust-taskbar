@@ -3,12 +3,14 @@ use crate::model::{
     DisplayItem, InterruptEvent, ModuleId, ModuleSnapshot, SpanTone, StateHub, TextSpan,
 };
 use crate::sqlite_ro;
-use crate::win_util::{epoch_secs, get_tick_ms};
+use crate::uia_wechat::{self, WeChatSessionEntry};
+use crate::win_util::{epoch_secs, get_tick_ms, is_foreground_process};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
 pub struct WeChatNotice {
@@ -158,13 +160,26 @@ pub fn spawn_wechat_collector(
     on_updated: Arc<dyn Fn() + Send + Sync>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let Some(db_path) = resolve_wpn_db_path() else {
-            return;
-        };
+        let wpn_db = resolve_wpn_db_path();
+        let mut last_seen_wpn_id: i64 = wpn_db
+            .as_deref()
+            .and_then(query_max_wechat_notif_id)
+            .unwrap_or(0);
+        let mut last_wpn_mtime: Option<SystemTime> = None;
 
-        // Seed watermark with current max Notification.Id so we only show NEW messages after launch
-        let mut last_seen_id: i64 = query_max_wechat_notif_id(&db_path).unwrap_or(0);
-        let mut last_mtime: Option<SystemTime> = None;
+        // Channel 1 & 2 baselines for WeChat 4.x (`Weixin.exe`) & 3.x (`WeChat.exe`)
+        let xwechat_dirs = discover_xwechat_db_dirs();
+        let mut last_wal_sig = compute_xwechat_wal_sig(&xwechat_dirs);
+        let mut known_sessions: HashMap<String, WeChatSessionEntry> = HashMap::new();
+        let mut uia_seeded = false;
+        if let Some(entries) = uia_wechat::poll_wechat_sessions() {
+            for e in entries {
+                known_sessions.insert(e.sender.clone(), e);
+            }
+            uia_seeded = true;
+        }
+        let mut last_uia_poll = Instant::now();
+        let mut last_fallback_alert: Option<Instant> = None;
 
         while !stop.load(Ordering::Relaxed) {
             let enabled = cfg
@@ -179,42 +194,182 @@ pub fn spawn_wechat_collector(
 
             store.prune_expired(&hub);
 
-            let cur_mtime = latest_db_mtime(&db_path);
-            if cur_mtime.is_some() && cur_mtime != last_mtime {
-                last_mtime = cur_mtime;
-                if let Some(new_items) = query_new_wechat_notifications(&db_path, last_seen_id) {
-                    let mut got_any = false;
-                    for (id, payload_xml) in new_items {
-                        if id > last_seen_id {
-                            last_seen_id = id;
+            let mut got_any = false;
+            let wx_foreground =
+                is_foreground_process("Weixin") || is_foreground_process("WeChat");
+
+            // 1. Check WeChat 4.x local DB WAL change (instant zero-CPU trigger)
+            let cur_wal_sig = compute_xwechat_wal_sig(&xwechat_dirs);
+            let wal_changed = cur_wal_sig != 0 && cur_wal_sig != last_wal_sig;
+            if wal_changed {
+                last_wal_sig = cur_wal_sig;
+            }
+
+            // 2. Poll WeChat 4.x/3.x UIA session_list immediately on WAL change, or gently every 2.5s
+            if wal_changed || last_uia_poll.elapsed() >= Duration::from_millis(2500) {
+                last_uia_poll = Instant::now();
+                if let Some(entries) = uia_wechat::poll_wechat_sessions() {
+                    if !uia_seeded {
+                        for e in entries {
+                            known_sessions.insert(e.sender.clone(), e);
                         }
-                        let (sender, msg) = parse_toast_xml(&payload_xml);
-                        if !sender.is_empty() || !msg.is_empty() {
-                            store.record_and_notify(
-                                WeChatNotice {
-                                    id: format!("wpn-{id}"),
-                                    sender: if sender.is_empty() {
-                                        "微信".to_string()
+                        uia_seeded = true;
+                    } else {
+                        for e in entries {
+                            let prev = known_sessions.get(&e.sender);
+                            let is_new_msg = match prev {
+                                None => !e.muted && e.unread_count > 0,
+                                Some(old) => {
+                                    if e.muted {
+                                        false
+                                    } else if e.unread_count > old.unread_count {
+                                        true
                                     } else {
-                                        sender
+                                        !wx_foreground
+                                            && e.raw_sig != old.raw_sig
+                                            && !e.preview.is_empty()
+                                            && e.preview != old.preview
+                                    }
+                                }
+                            };
+                            if is_new_msg {
+                                let msg = if e.preview.is_empty() {
+                                    format!("{} 条未读消息", e.unread_count.max(1))
+                                } else {
+                                    e.preview.clone()
+                                };
+                                store.record_and_notify(
+                                    WeChatNotice {
+                                        id: format!("uia-{}-{}", e.sender, get_tick_ms()),
+                                        sender: e.sender.clone(),
+                                        message: msg,
+                                        received_epoch: epoch_secs(),
                                     },
-                                    message: msg,
-                                    received_epoch: epoch_secs(),
-                                },
-                                &hub,
-                            );
-                            got_any = true;
+                                    &hub,
+                                );
+                                got_any = true;
+                            }
+                            known_sessions.insert(e.sender.clone(), e);
                         }
                     }
-                    if got_any {
-                        on_updated();
+                } else if wal_changed && !wx_foreground {
+                    // Fallback when WeChat is minimized to tray and Qt5 doesn't expose UIA rows:
+                    // notify cleanly with a 4s debounce so no message is ever missed!
+                    let cooled = last_fallback_alert
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(4));
+                    if cooled {
+                        last_fallback_alert = Some(Instant::now());
+                        store.record_and_notify(
+                            WeChatNotice {
+                                id: format!("wal-{}", get_tick_ms()),
+                                sender: "微信".to_string(),
+                                message: "收到新消息（点击查看）".to_string(),
+                                received_epoch: epoch_secs(),
+                            },
+                            &hub,
+                        );
+                        got_any = true;
                     }
                 }
             }
 
-            sleep_ms(&stop, 1500);
+            // 3. Also monitor Windows Toast Notification DB (`wpndatabase.db`) for Phone Link / WXWork / UWP
+            if let Some(ref db_path) = wpn_db {
+                let cur_mtime = latest_db_mtime(db_path);
+                if cur_mtime.is_some() && cur_mtime != last_wpn_mtime {
+                    last_wpn_mtime = cur_mtime;
+                    if let Some(new_items) =
+                        query_new_wechat_notifications(db_path, last_seen_wpn_id)
+                    {
+                        for (id, payload_xml) in new_items {
+                            if id > last_seen_wpn_id {
+                                last_seen_wpn_id = id;
+                            }
+                            let (sender, msg) = parse_toast_xml(&payload_xml);
+                            if !sender.is_empty() || !msg.is_empty() {
+                                store.record_and_notify(
+                                    WeChatNotice {
+                                        id: format!("wpn-{id}"),
+                                        sender: if sender.is_empty() {
+                                            "微信".to_string()
+                                        } else {
+                                            sender
+                                        },
+                                        message: msg,
+                                        received_epoch: epoch_secs(),
+                                    },
+                                    &hub,
+                                );
+                                got_any = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if got_any {
+                on_updated();
+            }
+
+            sleep_ms(&stop, 1200);
         }
     })
+}
+
+fn discover_xwechat_db_dirs() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        roots.push(PathBuf::from(&home).join("Documents").join("xwechat_files"));
+        roots.push(PathBuf::from(&home).join("Documents").join("WeChat Files"));
+    }
+    let mut out = Vec::new();
+    for root in roots {
+        if let Ok(rd) = fs::read_dir(&root) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                let db4 = p.join("db_storage");
+                if db4.is_dir() {
+                    out.push(db4);
+                }
+                let db3 = p.join("Msg");
+                if db3.is_dir() {
+                    out.push(db3);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn compute_xwechat_wal_sig(db_dirs: &[PathBuf]) -> u64 {
+    let mut sig = 0u64;
+    for dir in db_dirs {
+        // WeChat 4.x: db_storage/session/session.db-wal & db_storage/message/message_*.db-wal
+        for sub in ["session", "message"] {
+            let sub_dir = dir.join(sub);
+            if let Ok(rd) = fs::read_dir(&sub_dir) {
+                for ent in rd.flatten() {
+                    let name = ent.file_name().to_string_lossy().to_ascii_lowercase();
+                    if name.ends_with(".db-wal")
+                        && (name.starts_with("session") || name.starts_with("message_"))
+                        && !name.contains("fts")
+                        && !name.contains("resource")
+                    {
+                        if let Ok(m) = ent.metadata() {
+                            let ms = m
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                .map(|d| d.as_millis() as u64)
+                                .unwrap_or(0);
+                            sig = sig.wrapping_add(ms.wrapping_mul(31).wrapping_add(m.len()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sig
 }
 
 fn sleep_ms(stop: &AtomicBool, ms: u64) {
@@ -264,12 +419,15 @@ fn query_max_wechat_notif_id(db: &Path) -> Option<i64> {
 
 fn query_new_wechat_notifications(db: &Path, after_id: i64) -> Option<Vec<(i64, String)>> {
     let sql = format!(
-        "SELECT n.Id, n.Payload FROM Notification n \
+        "SELECT DISTINCT n.Id, n.Payload FROM Notification n \
          JOIN NotificationHandler h ON n.HandlerId = h.RecordId \
+         LEFT JOIN HandlerAssets a ON a.HandlerId = h.RecordId AND a.AssetKey = 'DisplayName' \
          WHERE n.Id > {after_id} AND (\
              LOWER(h.PrimaryId) LIKE '%wechat%' OR \
              LOWER(h.PrimaryId) LIKE '%weixin%' OR \
-             LOWER(h.PrimaryId) LIKE '%tencent%'\
+             LOWER(h.PrimaryId) LIKE '%wxwork%' OR \
+             LOWER(h.PrimaryId) LIKE '%tencent.mm%' OR \
+             a.AssetValue LIKE '%微信%'\
          ) ORDER BY n.Id ASC LIMIT 10"
     );
     let rows = sqlite_ro::query_snapshot_rows(db, "wpn_wx", &sql).ok()?;
