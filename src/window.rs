@@ -15,7 +15,7 @@ use crate::tray::{
 };
 use crate::win_util::{
     activate_window_by_process, get_time_sec, is_alt_down, is_foreground_fullscreen_covering,
-    to_wide, trim_working_set,
+    popup_wechat_window, to_wide, trim_working_set,
 };
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -397,27 +397,28 @@ unsafe fn handle_left_click(state_rc: &Rc<RefCell<BarState>>) {
         let mut st = state_rc.borrow_mut();
         let frames = st.engine.resolve_frames(&st.cfg);
         if let Some(frame) = frames.first() {
-            if frame.is_interrupt {
-                match frame.module {
-                    ModuleId::AiTasks => {
-                        if let Some(ref proc_name) = frame.click_process {
-                            let _ = activate_window_by_process(proc_name);
-                        }
-                        st.engine.clear_interrupt();
-                        paint_bar(&mut st);
-                        handled_notif = true;
-                    }
-                    ModuleId::WeChat => {
-                        let _ = activate_window_by_process("weixin");
-                        st.runtime.wechat_store.mark_all_read(&st.runtime.hub);
-                        st.engine.clear_interrupt();
-                        let snaps = st.runtime.hub.snapshot_all();
-                        st.engine.sync_snapshots(snaps);
-                        paint_bar(&mut st);
-                        handled_notif = true;
-                    }
-                    _ => {}
+            if frame.module == ModuleId::WeChat {
+                // Single click anywhere on WeChat notification pops up WeChat immediately
+                // (even when minimized to the system tray) without blocking the UI thread.
+                std::thread::spawn(|| {
+                    let _ = popup_wechat_window();
+                });
+                st.runtime.wechat_store.mark_all_read(&st.runtime.hub);
+                st.engine.clear_interrupt();
+                let snaps = st.runtime.hub.snapshot_all();
+                st.engine.sync_snapshots(snaps);
+                paint_bar(&mut st);
+                handled_notif = true;
+            } else if frame.is_interrupt && frame.module == ModuleId::AiTasks {
+                if let Some(ref proc_name) = frame.click_process {
+                    let p = proc_name.clone();
+                    std::thread::spawn(move || {
+                        let _ = activate_window_by_process(&p);
+                    });
                 }
+                st.engine.clear_interrupt();
+                paint_bar(&mut st);
+                handled_notif = true;
             }
         }
     }

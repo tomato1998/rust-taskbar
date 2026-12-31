@@ -7,20 +7,23 @@ use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, SetProcessWorkingSetSize, PROCESS_QUERY_INFORMATION,
-    PROCESS_VM_READ,
+    AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, OpenProcess,
+    QueryFullProcessImageNameW, SetProcessWorkingSetSize, PROCESS_QUERY_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, keybd_event, KEYEVENTF_KEYUP, VK_MEDIA_PLAY_PAUSE, VK_MENU,
 };
 use windows_sys::Win32::UI::Shell::{
-    SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+    SHQueryUserNotificationState, ShellExecuteW, QUNS_BUSY, QUNS_PRESENTATION_MODE,
+    QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow,
-    MB_ICONASTERISK, SW_RESTORE,
+    AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow,
+    GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, SetForegroundWindow, ShowWindow, GWL_STYLE, GW_OWNER, MB_ICONASTERISK,
+    SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WS_CHILD,
 };
 
 pub fn to_wide(s: &str) -> Vec<u16> {
@@ -447,6 +450,47 @@ pub fn get_process_name(pid: u32) -> Option<String> {
     }
 }
 
+/// Reliably restores and brings `hwnd` to the foreground even when called from a
+/// `WS_EX_NOACTIVATE` taskbar window.
+pub fn force_foreground_window(hwnd: HWND) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    unsafe {
+        let _ = AllowSetForegroundWindow(0xFFFF_FFFF);
+        if IsWindowVisible(hwnd) == 0 {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if fg.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(fg, ptr::null_mut())
+        };
+        let target_tid = GetWindowThreadProcessId(hwnd, ptr::null_mut());
+
+        let attached_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+        let attached_tgt =
+            target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid
+                && AttachThreadInput(cur_tid, target_tid, 1) != 0;
+
+        BringWindowToTop(hwnd);
+        let ok = SetForegroundWindow(hwnd) != 0;
+
+        if attached_tgt {
+            AttachThreadInput(cur_tid, target_tid, 0);
+        }
+        if attached_fg {
+            AttachThreadInput(cur_tid, fg_tid, 0);
+        }
+        ok || GetForegroundWindow() == hwnd
+    }
+}
+
 /// Brings the first visible window whose process name matches `target` (case-insensitive substring)
 /// to the foreground.
 pub fn activate_window_by_process(target: &str) -> bool {
@@ -456,17 +500,180 @@ pub fn activate_window_by_process(target: &str) -> bool {
     }
     for win in enumerate_titled_windows() {
         if win.process_name.to_ascii_lowercase().contains(&needle) {
-            let hwnd = win.hwnd as HWND;
-            unsafe {
-                if IsIconic(hwnd) != 0 {
-                    ShowWindow(hwnd, SW_RESTORE);
-                }
-                SetForegroundWindow(hwnd);
-            }
-            return true;
+            return force_foreground_window(win.hwnd as HWND);
         }
     }
     false
+}
+
+/// Reliably pops up WeChat 4.x (`Weixin.exe`) or 3.x (`WeChat.exe`) on a single click —
+/// works whether WeChat is behind other windows, minimized on the taskbar, or hidden in the system tray!
+pub fn popup_wechat_window() -> bool {
+    struct Ctx {
+        visible_best: Option<(i64, HWND)>,
+        hidden_best: Option<(i64, HWND)>,
+        exe_path: Option<String>,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        let Some(pname) = get_process_name(pid) else {
+            return 1;
+        };
+        if !pname.eq_ignore_ascii_case("Weixin") && !pname.eq_ignore_ascii_case("WeChat") {
+            return 1;
+        }
+        let ctx = &mut *(lparam as *mut Ctx);
+        if ctx.exe_path.is_none() {
+            ctx.exe_path = get_process_exe_path(pid);
+        }
+
+        // Skip child / owned helper windows
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        if (style & WS_CHILD) != 0 || !GetWindow(hwnd, GW_OWNER).is_null() {
+            return 1;
+        }
+
+        let mut cls_buf = [0u16; 128];
+        let clen = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+        if clen <= 0 {
+            return 1;
+        }
+        let cls = from_wide(&cls_buf[..clen as usize]);
+        let is_main_cls = cls == "WeChatMainWndForPC"
+            || (cls.starts_with("Qt") && cls.ends_with("QWindowIcon"));
+        if !is_main_cls {
+            return 1;
+        }
+
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let _ = GetWindowRect(hwnd, &mut rc);
+        let w = (rc.right - rc.left).max(0) as i64;
+        let h = (rc.bottom - rc.top).max(0) as i64;
+        let area = w * h;
+        let visible = IsWindowVisible(hwnd) != 0;
+        let iconic = IsIconic(hwnd) != 0;
+
+        if visible {
+            if (iconic || (w >= 300 && h >= 300))
+                && ctx.visible_best.is_none_or(|(a, _)| area > a)
+            {
+                ctx.visible_best = Some((area, hwnd));
+            }
+        } else if w >= 300 && h >= 300 && ctx.hidden_best.is_none_or(|(a, _)| area > a) {
+            ctx.hidden_best = Some((area, hwnd));
+        }
+        1
+    }
+
+    let mut ctx = Ctx {
+        visible_best: None,
+        hidden_best: None,
+        exe_path: None,
+    };
+    unsafe {
+        EnumWindows(Some(enum_cb), &mut ctx as *mut _ as LPARAM);
+    }
+
+    // 1. Prefer already-visible or taskbar-minimized main window
+    if let Some((_, hwnd)) = ctx.visible_best {
+        if force_foreground_window(hwnd) {
+            return true;
+        }
+    }
+
+    // 2. Restore tray-hidden main window directly
+    if let Some((_, hwnd)) = ctx.hidden_best {
+        force_foreground_window(hwnd);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        unsafe {
+            if IsWindowVisible(hwnd) != 0 && GetForegroundWindow() == hwnd {
+                return true;
+            }
+        }
+    }
+
+    // 3. Fallback: invoke the running Weixin.exe / WeChat.exe single-instance launcher to wake from tray!
+    let exe_path = ctx.exe_path.or_else(find_installed_wechat_exe);
+    if let Some(exe) = exe_path {
+        let op = to_wide("open");
+        let file = to_wide(&exe);
+        let rc = unsafe {
+            ShellExecuteW(
+                ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        return rc as isize > 32;
+    }
+
+    false
+}
+
+fn get_process_exe_path(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
+        CloseHandle(h);
+        if ok && len > 0 {
+            Some(String::from_utf16_lossy(&buf[..len as usize]))
+        } else {
+            None
+        }
+    }
+}
+
+fn find_installed_wechat_exe() -> Option<String> {
+    for (subkey, exe) in [
+        (r"Software\Tencent\Weixin", "Weixin.exe"),
+        (r"Software\Tencent\WeChat", "WeChat.exe"),
+    ] {
+        let sk = to_wide(subkey);
+        let vn = to_wide("InstallPath");
+        let mut hkey: HKEY = ptr::null_mut();
+        if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sk.as_ptr(), 0, KEY_READ, &mut hkey) } == 0 {
+            let mut buf = [0u16; 512];
+            let mut sz = (buf.len() * 2) as u32;
+            let mut ty = 0u32;
+            let rc = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    vn.as_ptr(),
+                    ptr::null(),
+                    &mut ty,
+                    buf.as_mut_ptr() as *mut u8,
+                    &mut sz,
+                )
+            };
+            unsafe { RegCloseKey(hkey) };
+            if rc == 0 && sz >= 2 {
+                let folder = from_wide(&buf[..(sz as usize / 2)]);
+                let p = std::path::PathBuf::from(folder.trim()).join(exe);
+                if p.is_file() {
+                    return Some(p.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Activates ComCtl32 v6 visual styles via `shell32.dll` resource #124.

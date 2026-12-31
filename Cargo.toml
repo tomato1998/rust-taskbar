@@ -1,6 +1,6 @@
 [package]
 name = "rust-taskbar"
-version = "0.3.5"
+version = "0.4.0"
 edition = "2021"
 description = "Ultra-lightweight modular Windows 11 taskbar info bar in pure Rust + Win32 + GDI+"
 license = "MIT"

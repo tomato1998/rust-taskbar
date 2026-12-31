@@ -2,6 +2,7 @@ use crate::audio_session;
 use crate::config::{AppConfig, ModuleDisplayMode};
 use crate::http_client::{http_get_utf8, url_encode};
 use crate::model::{DisplayItem, InterruptEvent, ModuleId, ModuleSnapshot, StateHub, TextSpan};
+use crate::netease_elog::NetEaseElogReader;
 use crate::smtc;
 use crate::win_util::{find_process_window_title_any, get_tick_ms, has_process_window};
 use serde::{Deserialize, Serialize};
@@ -26,10 +27,12 @@ struct CachedLyrics {
 
 #[derive(Debug, Clone)]
 struct MediaState {
+    song_id: Option<u64>,
     title: String,
     artist: String,
     is_playing: bool,
     position_ms: i64,
+    has_exact_pos: bool,
     sampled_at: Instant,
     is_netease: bool,
 }
@@ -46,11 +49,12 @@ pub fn spawn_lyrics_collector(
         let mut last_track_key = String::new();
         let mut current_lines: Vec<LyricLine> = Vec::new();
         let mut last_emitted_text = String::new();
-        let mut last_smtc_poll = Instant::now() - Duration::from_secs(10);
+        let mut last_poll = Instant::now() - Duration::from_secs(10);
         let mut cached_media: Option<MediaState> = None;
         let mut local_play_pos_ms: i64 = 0;
         let mut last_loop_instant = Instant::now();
         let mut last_netease_sound_at: Option<Instant> = None;
+        let mut elog_reader = NetEaseElogReader::default();
 
         while !stop.load(Ordering::Relaxed) {
             let loop_dt_ms = last_loop_instant.elapsed().as_millis() as i64;
@@ -76,10 +80,15 @@ pub fn spawn_lyrics_collector(
                 continue;
             }
 
-            // Poll NetEase strictly via WASAPI + passive kernel window title (ZERO SMTC when cloudmusic is running)
-            if last_smtc_poll.elapsed() >= Duration::from_millis(800) {
-                last_smtc_poll = Instant::now();
-                cached_media = poll_media_state(prefer_netease_only, &mut last_netease_sound_at);
+            // Poll NetEase native `cloudmusic.elog` (zero SMTC, exact seek/play/pause/songId)
+            // every 250ms — incremental file size check takes <0.05ms when idle!
+            if last_poll.elapsed() >= Duration::from_millis(250) {
+                last_poll = Instant::now();
+                cached_media = poll_media_state(
+                    prefer_netease_only,
+                    &mut elog_reader,
+                    &mut last_netease_sound_at,
+                );
             }
 
             if let Some(ref media) = cached_media {
@@ -89,17 +98,26 @@ pub fn spawn_lyrics_collector(
                         hub.update_snapshot(ModuleSnapshot::empty(ModuleId::Lyrics));
                         on_updated();
                     }
-                    std::thread::sleep(Duration::from_millis(450));
+                    std::thread::sleep(Duration::from_millis(260));
                     continue;
                 }
 
-                let track_key = format!("{}||{}", media.title, media.artist);
+                let track_key = if let Some(id) = media.song_id {
+                    format!("id:{id}")
+                } else {
+                    format!("{}||{}", media.title, media.artist)
+                };
                 let mut track_changed = false;
                 if track_key != last_track_key {
                     last_track_key = track_key;
                     track_changed = true;
                     local_play_pos_ms = media.position_ms;
-                    current_lines = resolve_lyrics_for_track(&media.title, &media.artist, &cache_dir);
+                    current_lines = resolve_lyrics_for_track(
+                        media.song_id,
+                        &media.title,
+                        &media.artist,
+                        &cache_dir,
+                    );
                 }
 
                 // When Lyrics is configured as EventOnly ("歌曲播放作为通知事件"), emit a timed
@@ -113,9 +131,9 @@ pub fn spawn_lyrics_collector(
                     hub.push_interrupt(InterruptEvent {
                         module: ModuleId::Lyrics,
                         badge: if media.is_netease {
-                            "♪ 网易云".to_string()
+                            "网易云".to_string()
                         } else {
-                            "♪ 正在播放".to_string()
+                            "正在播放".to_string()
                         },
                         badge_color: ModuleId::Lyrics.default_badge_color(),
                         item: DisplayItem {
@@ -132,9 +150,9 @@ pub fn spawn_lyrics_collector(
                     on_updated();
                 }
 
-                // Some players (including NetEase Cloud Music) report Position=0ms on SMTC.
-                // When SMTC provides a non-zero position, sync directly; otherwise advance a local clock.
-                let pos_ms = if media.position_ms > 0 {
+                // Exact position from `cloudmusic.elog` (or non-NetEase SMTC) syncs seek immediately;
+                // fallback local clock advances smoothly when only window title + WASAPI are available.
+                let pos_ms = if media.has_exact_pos {
                     let elapsed = media.sampled_at.elapsed().as_millis() as i64;
                     local_play_pos_ms = media.position_ms + elapsed;
                     (local_play_pos_ms + offset_ms).max(0)
@@ -166,9 +184,9 @@ pub fn spawn_lyrics_collector(
                     let snap = ModuleSnapshot {
                         module: ModuleId::Lyrics,
                         badge: if media.is_netease {
-                            "♪ 网易云".to_string()
+                            "网易云".to_string()
                         } else {
-                            "♪ 歌词".to_string()
+                            "歌词".to_string()
                         },
                         badge_color: ModuleId::Lyrics.default_badge_color(),
                         items: vec![DisplayItem {
@@ -185,14 +203,14 @@ pub fn spawn_lyrics_collector(
                     on_updated();
                 }
 
-                std::thread::sleep(Duration::from_millis(220));
+                std::thread::sleep(Duration::from_millis(160));
             } else {
                 if !last_emitted_text.is_empty() {
                     last_emitted_text.clear();
                     hub.update_snapshot(ModuleSnapshot::empty(ModuleId::Lyrics));
                     on_updated();
                 }
-                std::thread::sleep(Duration::from_millis(900));
+                std::thread::sleep(Duration::from_millis(600));
             }
         }
         smtc::release_thread_cache();
@@ -201,17 +219,41 @@ pub fn spawn_lyrics_collector(
 
 fn poll_media_state(
     prefer_netease_only: bool,
+    elog_reader: &mut NetEaseElogReader,
     last_netease_sound_at: &mut Option<Instant>,
 ) -> Option<MediaState> {
     // 1. STRICT ZERO-SMTC isolation for NetEase Cloud Music (`cloudmusic.exe`):
-    //    - Whenever `cloudmusic.exe` is running at all, NEVER create or poll WinRT SMTC
-    //      (`GlobalSystemMediaTransportControlsSessionManager`), and release any cached
-    //      SMTC manager immediately. Even broker-level SMTC polling interferes with NetEase
-    //      3.1.x's hidden `MediaPlayer SMTC window` and breaks background track auto-advance!
-    //    - Reads song title via passive kernel `GetWindowTextW` (works minimized/in tray, zero IPC).
-    //    - Detects playing vs paused via Windows Core Audio WASAPI (`AudioSrv`) session state & peak meter.
+    //    - Primary: Daozai-style native incremental `cloudmusic.elog` decoding!
+    //      Gives exact `song_id`, instant play/pause state, AND real-time seek sync (`setPlayingPosition`)
+    //      with ZERO SMTC/WinRT calls so background auto-advance is 100% untouched!
+    //    - Fallback: passive kernel `GetWindowTextW` + WASAPI peak meter (still ZERO SMTC).
     if has_process_window("cloudmusic") {
         smtc::release_thread_cache();
+        if let Some(elog) = elog_reader.poll() {
+            let (mut title, mut artist) = (elog.title, elog.artist);
+            if title.is_empty() || artist.is_empty() {
+                if let Some(raw_title) = find_process_window_title_any("cloudmusic") {
+                    let (wt, wa) = split_song_artist(&raw_title);
+                    if title.is_empty() {
+                        title = wt;
+                    }
+                    if artist.is_empty() {
+                        artist = wa;
+                    }
+                }
+            }
+            return Some(MediaState {
+                song_id: Some(elog.song_id),
+                title,
+                artist,
+                is_playing: elog.is_playing,
+                position_ms: elog.position_ms,
+                has_exact_pos: true,
+                sampled_at: elog.sampled_at,
+                is_netease: true,
+            });
+        }
+
         if let Some(raw_title) = find_process_window_title_any("cloudmusic") {
             let (title, artist) = split_song_artist(&raw_title);
             if !title.is_empty() {
@@ -221,7 +263,6 @@ fn poll_media_state(
                             *last_netease_sound_at = Some(Instant::now());
                             true
                         } else if active {
-                            // Grace period (4s) bridges quiet song intros/outros without flickering.
                             last_netease_sound_at
                                 .is_some_and(|t| t.elapsed() <= Duration::from_secs(4))
                         } else {
@@ -231,19 +272,22 @@ fn poll_media_state(
                     None => false,
                 };
                 return Some(MediaState {
+                    song_id: None,
                     title,
                     artist,
                     is_playing,
                     position_ms: 0,
+                    has_exact_pos: false,
                     sampled_at: Instant::now(),
                     is_netease: true,
                 });
             }
         }
-        // NetEase is open (e.g. paused or between tracks with title "网易云音乐"):
-        // do NOT fall through to SMTC polling while cloudmusic.exe is running!
+        // NetEase is open (paused or switching tracks): never fall through to SMTC!
         return None;
     }
+
+    elog_reader.reset();
 
     if prefer_netease_only {
         return None;
@@ -259,10 +303,12 @@ fn poll_media_state(
         }
         if s.is_playing && !s.title.is_empty() {
             return Some(MediaState {
+                song_id: None,
                 title: s.title,
                 artist: s.artist,
                 is_playing: true,
                 position_ms: s.position_ms,
+                has_exact_pos: s.position_ms > 0,
                 sampled_at: Instant::now(),
                 is_netease: false,
             });
@@ -280,8 +326,15 @@ fn split_song_artist(title: &str) -> (String, String) {
     }
 }
 
-fn resolve_lyrics_for_track(title: &str, artist: &str, cache_dir: &Path) -> Vec<LyricLine> {
-    let song_id = lookup_netease_local_song_id(title, artist)
+fn resolve_lyrics_for_track(
+    exact_song_id: Option<u64>,
+    title: &str,
+    artist: &str,
+    cache_dir: &Path,
+) -> Vec<LyricLine> {
+    let song_id = exact_song_id
+        .filter(|&id| id > 0)
+        .or_else(|| lookup_netease_local_song_id(title, artist))
         .or_else(|| search_netease_song_id(title, artist));
 
     let Some(id) = song_id else {
@@ -543,6 +596,21 @@ pub fn parse_yrc_with_translation(yrc_raw: &str, trans_raw: &str) -> Vec<LyricLi
 }
 
 pub fn parse_lrc(raw: &str) -> Vec<(i64, String)> {
+    let raw = raw.trim_start_matches('\u{feff}');
+    // Respect embedded LRC `[offset:ms]` tag (positive = display earlier, matching Daozai)
+    let file_offset_ms = raw
+        .lines()
+        .find_map(|l| {
+            let tag = l.trim().strip_prefix('[')?.strip_suffix(']')?;
+            let (k, v) = tag.split_once(':')?;
+            if k.eq_ignore_ascii_case("offset") {
+                v.trim().parse::<i64>().ok().filter(|ms| ms.abs() <= 60_000)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+
     let mut out = Vec::new();
     for line in raw.lines() {
         let mut rest = line.trim();
@@ -553,10 +621,10 @@ pub fn parse_lrc(raw: &str) -> Vec<(i64, String)> {
             };
             let tag = &rest[1..close];
             if let Some(ms) = parse_lrc_timestamp(tag) {
-                stamps.push(ms);
+                stamps.push((ms - file_offset_ms).max(0));
                 rest = &rest[close + 1..];
             } else {
-                // Metadata tag like [ar:...], [ti:...], skip line
+                // Metadata tag like [ar:...], [ti:...], [offset:...], skip line
                 stamps.clear();
                 break;
             }
@@ -573,20 +641,27 @@ pub fn parse_lrc(raw: &str) -> Vec<(i64, String)> {
 }
 
 fn parse_lrc_timestamp(tag: &str) -> Option<i64> {
-    let (min_s, sec_s) = tag.split_once(':')?;
-    let mins: i64 = min_s.trim().parse().ok()?;
-    let (secs, frac_ms) = if let Some((s, f)) = sec_s.split_once('.') {
-        let sv: i64 = s.trim().parse().ok()?;
-        let ft = f.trim();
-        let fms = match ft.len() {
-            0 => 0,
+    let mut parts = tag.split(':');
+    let mins: i64 = parts.next()?.trim().parse().ok()?;
+    let sec_part = parts.next()?.trim();
+    let extra_frac = parts.next().map(|s| s.trim());
+    if parts.next().is_some() {
+        return None;
+    }
+    let (secs, frac_str) = if let Some(ef) = extra_frac {
+        (sec_part.parse::<i64>().ok()?, Some(ef))
+    } else if let Some((s, f)) = sec_part.split_once('.').or_else(|| sec_part.split_once(',')) {
+        (s.trim().parse::<i64>().ok()?, Some(f.trim()))
+    } else {
+        (sec_part.parse::<i64>().ok()?, None)
+    };
+    let frac_ms = match frac_str {
+        None | Some("") => 0,
+        Some(ft) => match ft.len() {
             1 => ft.parse::<i64>().ok()? * 100,
             2 => ft.parse::<i64>().ok()? * 10,
             _ => ft[..3].parse::<i64>().ok()?,
-        };
-        (sv, fms)
-    } else {
-        (sec_s.trim().parse::<i64>().ok()?, 0)
+        },
     };
     Some(mins * 60_000 + secs * 1000 + frac_ms)
 }

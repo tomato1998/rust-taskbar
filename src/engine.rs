@@ -92,6 +92,7 @@ pub struct ResolvedSlotFrame {
     pub transition_style: TransitionStyle,
     pub is_interrupt: bool,
     pub pulse_phase: f32,
+    #[allow(dead_code)]
     pub active_dot: bool,
     pub click_process: Option<String>,
     pub ticker_loop_width_hint: bool,

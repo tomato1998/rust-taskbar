@@ -7,7 +7,7 @@ use crate::gdiplus::{
     GdipCreateFontFamilyFromName, GdipCreateFromHDC, GdipCreatePen1, GdipCreateSolidFill,
     GdipCreateStringFormat, GdipDeleteBrush, GdipDeleteFont, GdipDeleteFontFamily,
     GdipDeleteGraphics, GdipDeletePath, GdipDeletePen, GdipDeleteStringFormat, GdipDrawLine,
-    GdipDrawPath, GdipDrawString, GdipFillEllipse, GdipFillPath,
+    GdipDrawPath, GdipDrawString, GdipFillPath,
     GdipGetGenericFontFamilySansSerif, GdipMeasureString, GdipResetClip, GdipSetClipRect,
     GdipSetPixelOffsetMode, GdipSetSmoothingMode, GdipSetStringFormatAlign,
     GdipSetStringFormatFlags, GdipSetStringFormatLineAlign, GdipSetStringFormatTrimming,
@@ -18,8 +18,12 @@ use crate::gdiplus::{
     STRING_FORMAT_FLAGS_MEASURE_TRAILING_SPACES, STRING_FORMAT_FLAGS_NO_WRAP,
     STRING_TRIMMING_NONE, TEXT_RENDERING_HINT_ANTI_ALIAS, UNIT_PIXEL,
 };
+use crate::icons::{
+    draw_ai_sparkle_icon, draw_music_note_icon, draw_music_spectrum, draw_netease_icon,
+    draw_stock_icon, draw_todo_icon, draw_wechat_icon,
+};
 use crate::model::{ModuleId, SpanTone, TextSpan};
-use crate::win_util::{is_taskbar_light_theme, to_wide};
+use crate::win_util::{get_time_sec, is_taskbar_light_theme, to_wide};
 use std::ptr;
 
 struct CachedFonts {
@@ -382,75 +386,120 @@ unsafe fn draw_slot(
     };
 
     if cfg.appearance.show_module_badge {
-        let badge_w_text = measure_text(g, &frame.badge, font_badge, fmt_typo);
-        let dot_extra = if frame.active_dot { 8.0 * s } else { 0.0 };
-        let badge_w = (badge_w_text + 12.0 * s + dot_extra).clamp(32.0 * s, 118.0 * s);
-        let badge_h = (bar_h - 10.0 * s).clamp(18.0 * s, 24.0 * s);
-        let badge_y = (bar_h - badge_h) * 0.5 + y_shift * 0.4;
+        let icon_sz = (bar_h - 10.0 * s).clamp(18.0 * s, 22.0 * s);
+        let icon_y = (bar_h - icon_sz) * 0.5 + y_shift * 0.4;
+        let icon_a = (250.0 * alpha_mul).clamp(0.0, 255.0) as u8;
 
-        let bpath = create_rounded_rect_path(cursor_x, badge_y, badge_w, badge_h, badge_h * 0.45);
-        let badge_bg_a = if frame.is_interrupt {
-            (235.0 * alpha_mul) as u8
-        } else {
-            (215.0 * alpha_mul) as u8
-        };
-        let mut bfill: *mut GpSolidFill = ptr::null_mut();
-        GdipCreateSolidFill(with_alpha(frame.badge_color, badge_bg_a), &mut bfill);
-        if !bpath.is_null() && !bfill.is_null() {
-            GdipFillPath(g, bfill as *mut GpBrush, bpath);
-        }
-        if !bfill.is_null() {
-            GdipDeleteBrush(bfill as *mut GpBrush);
-        }
-        if !bpath.is_null() {
-            GdipDeletePath(bpath);
-        }
+        match frame.module {
+            ModuleId::Lyrics => {
+                // Daozai-inspired clean NetEase red disc + animated 5-bar music spectrum
+                if frame.badge.contains("网易云") {
+                    draw_netease_icon(g, cursor_x, icon_y, icon_sz, icon_a);
+                } else {
+                    draw_music_note_icon(g, cursor_x, icon_y, icon_sz, icon_a);
+                }
+                cursor_x += icon_sz + 5.5 * s;
 
-        let mut text_x = cursor_x;
-        let mut text_w = badge_w;
-        if frame.active_dot {
-            let dot_a = ((150.0 + 105.0 * frame.pulse_phase) * alpha_mul) as u8;
-            let mut dot_br: *mut GpSolidFill = ptr::null_mut();
-            GdipCreateSolidFill(argb(dot_a, 255, 255, 255), &mut dot_br);
-            if !dot_br.is_null() {
-                let ds = 5.0 * s;
-                GdipFillEllipse(
+                let spec_w = 18.0 * s;
+                let spec_col = if frame.badge.contains("网易云") {
+                    if is_dark {
+                        argb((235.0 * alpha_mul) as u8, 255, 102, 118)
+                    } else {
+                        argb((235.0 * alpha_mul) as u8, 220, 38, 60)
+                    }
+                } else if is_dark {
+                    argb((220.0 * alpha_mul) as u8, 244, 247, 255)
+                } else {
+                    argb((220.0 * alpha_mul) as u8, 51, 65, 85)
+                };
+                draw_music_spectrum(
                     g,
-                    dot_br as *mut GpBrush,
-                    cursor_x + 6.0 * s,
-                    badge_y + (badge_h - ds) * 0.5,
-                    ds,
-                    ds,
+                    cursor_x,
+                    bar_h * 0.5 + y_shift * 0.4,
+                    spec_w,
+                    icon_sz * 0.62,
+                    get_time_sec(),
+                    true,
+                    spec_col,
                 );
-                GdipDeleteBrush(dot_br as *mut GpBrush);
+                cursor_x += spec_w + 7.0 * s;
             }
-            text_x += 7.0 * s;
-            text_w -= 7.0 * s;
+            ModuleId::WeChat => {
+                // Iconic WeChat green dual-bubble brand icon (with subtle alert dot when notifying)
+                draw_wechat_icon(
+                    g,
+                    cursor_x,
+                    icon_y,
+                    icon_sz,
+                    icon_a,
+                    frame.pulse_phase,
+                    frame.is_interrupt,
+                );
+                cursor_x += icon_sz + 7.0 * s;
+            }
+            ModuleId::Stock => {
+                draw_stock_icon(g, cursor_x, icon_y, icon_sz, frame.badge_color, icon_a);
+                cursor_x += icon_sz + 6.0 * s;
+                if frame.is_interrupt {
+                    cursor_x += draw_compact_pill(
+                        g,
+                        cursor_x,
+                        bar_h,
+                        y_shift,
+                        s,
+                        alpha_mul,
+                        "预警",
+                        frame.badge_color,
+                        font_badge,
+                        fmt_typo,
+                        fmt_badge,
+                    );
+                }
+            }
+            ModuleId::AiTasks => {
+                draw_ai_sparkle_icon(g, cursor_x, icon_y, icon_sz, frame.badge_color, icon_a);
+                cursor_x += icon_sz + 6.0 * s;
+                if frame.is_interrupt
+                    && (frame.badge.contains("待确认")
+                        || frame.badge.contains("完成")
+                        || frame.badge.contains("失败"))
+                {
+                    let short_tag = frame.badge.trim_start_matches("AI ").trim();
+                    cursor_x += draw_compact_pill(
+                        g,
+                        cursor_x,
+                        bar_h,
+                        y_shift,
+                        s,
+                        alpha_mul,
+                        short_tag,
+                        frame.badge_color,
+                        font_badge,
+                        fmt_typo,
+                        fmt_badge,
+                    );
+                }
+            }
+            ModuleId::Todo => {
+                draw_todo_icon(g, cursor_x, icon_y, icon_sz, frame.badge_color, icon_a);
+                cursor_x += icon_sz + 6.0 * s;
+                if frame.is_interrupt {
+                    cursor_x += draw_compact_pill(
+                        g,
+                        cursor_x,
+                        bar_h,
+                        y_shift,
+                        s,
+                        alpha_mul,
+                        "提醒",
+                        frame.badge_color,
+                        font_badge,
+                        fmt_typo,
+                        fmt_badge,
+                    );
+                }
+            }
         }
-
-        let mut bt_br: *mut GpSolidFill = ptr::null_mut();
-        GdipCreateSolidFill(argb((252.0 * alpha_mul) as u8, 255, 255, 255), &mut bt_br);
-        if !bt_br.is_null() {
-            let wtext = to_wide(&frame.badge);
-            let rect = RectF {
-                x: text_x,
-                y: badge_y - 0.5 * s,
-                width: text_w,
-                height: badge_h + 1.0 * s,
-            };
-            GdipDrawString(
-                g,
-                wtext.as_ptr(),
-                (wtext.len() - 1) as i32,
-                font_badge,
-                &rect,
-                fmt_badge,
-                bt_br as *const GpBrush,
-            );
-            GdipDeleteBrush(bt_br as *mut GpBrush);
-        }
-
-        cursor_x += badge_w + 7.0 * s;
     }
 
     let pause_reserve = if manual_paused && !frame.is_interrupt {
@@ -559,6 +608,63 @@ unsafe fn draw_slot(
     }
 
     (total_w, viewport_x, viewport_w, scrolled)
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_compact_pill(
+    g: *mut GpGraphics,
+    x: f32,
+    bar_h: f32,
+    y_shift: f32,
+    s: f32,
+    alpha_mul: f32,
+    label: &str,
+    bg_color: u32,
+    font_badge: *mut GpFont,
+    fmt_typo: *mut GpStringFormat,
+    fmt_badge: *mut GpStringFormat,
+) -> f32 {
+    if label.is_empty() {
+        return 0.0;
+    }
+    let tw = measure_text(g, label, font_badge, fmt_typo);
+    let pw = (tw + 10.0 * s).clamp(26.0 * s, 64.0 * s);
+    let ph = (bar_h - 12.0 * s).clamp(16.0 * s, 21.0 * s);
+    let py = (bar_h - ph) * 0.5 + y_shift * 0.4;
+    let bpath = create_rounded_rect_path(x, py, pw, ph, ph * 0.45);
+    let mut bfill: *mut GpSolidFill = ptr::null_mut();
+    GdipCreateSolidFill(with_alpha(bg_color, (230.0 * alpha_mul) as u8), &mut bfill);
+    if !bpath.is_null() && !bfill.is_null() {
+        GdipFillPath(g, bfill as *mut GpBrush, bpath);
+    }
+    if !bfill.is_null() {
+        GdipDeleteBrush(bfill as *mut GpBrush);
+    }
+    if !bpath.is_null() {
+        GdipDeletePath(bpath);
+    }
+    let mut bt_br: *mut GpSolidFill = ptr::null_mut();
+    GdipCreateSolidFill(argb((252.0 * alpha_mul) as u8, 255, 255, 255), &mut bt_br);
+    if !bt_br.is_null() {
+        let wtext = to_wide(label);
+        let rect = RectF {
+            x,
+            y: py - 0.5 * s,
+            width: pw,
+            height: ph + 1.0 * s,
+        };
+        GdipDrawString(
+            g,
+            wtext.as_ptr(),
+            (wtext.len() - 1) as i32,
+            font_badge,
+            &rect,
+            fmt_badge,
+            bt_br as *const GpBrush,
+        );
+        GdipDeleteBrush(bt_br as *mut GpBrush);
+    }
+    pw + 6.0 * s
 }
 
 #[allow(clippy::too_many_arguments)]

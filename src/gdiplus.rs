@@ -34,6 +34,15 @@ pub const STRING_FORMAT_FLAGS_NO_WRAP: i32 = 0x0000_1000;
 pub const STRING_FORMAT_FLAGS_MEASURE_TRAILING_SPACES: i32 = 0x0000_0800;
 pub const STRING_TRIMMING_NONE: i32 = 0;
 pub const COMBINE_MODE_REPLACE: i32 = 0;
+pub const LINE_CAP_ROUND: i32 = 2;
+pub const LINE_JOIN_ROUND: i32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct PointF {
+    pub x: f32,
+    pub y: f32,
+}
 
 #[repr(C)]
 pub struct GdiplusStartupInput {
@@ -103,6 +112,9 @@ extern "system" {
     pub fn GdipDeleteBrush(brush: *mut GpBrush) -> GpStatus;
     pub fn GdipCreatePen1(color: u32, width: f32, unit: i32, pen: *mut *mut GpPen) -> GpStatus;
     pub fn GdipDeletePen(pen: *mut GpPen) -> GpStatus;
+    pub fn GdipSetPenStartCap(pen: *mut GpPen, start_cap: i32) -> GpStatus;
+    pub fn GdipSetPenEndCap(pen: *mut GpPen, end_cap: i32) -> GpStatus;
+    pub fn GdipSetPenLineJoin(pen: *mut GpPen, line_join: i32) -> GpStatus;
 
     pub fn GdipDrawLine(
         graphics: *mut GpGraphics,
@@ -112,6 +124,22 @@ extern "system" {
         x2: f32,
         y2: f32,
     ) -> GpStatus;
+    pub fn GdipDrawLines(
+        graphics: *mut GpGraphics,
+        pen: *mut GpPen,
+        points: *const PointF,
+        count: i32,
+    ) -> GpStatus;
+    pub fn GdipDrawArc(
+        graphics: *mut GpGraphics,
+        pen: *mut GpPen,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        start_angle: f32,
+        sweep_angle: f32,
+    ) -> GpStatus;
     pub fn GdipFillEllipse(
         graphics: *mut GpGraphics,
         brush: *mut GpBrush,
@@ -119,6 +147,13 @@ extern "system" {
         y: f32,
         width: f32,
         height: f32,
+    ) -> GpStatus;
+    pub fn GdipFillPolygon(
+        graphics: *mut GpGraphics,
+        brush: *mut GpBrush,
+        points: *const PointF,
+        count: i32,
+        fill_mode: i32,
     ) -> GpStatus;
 
     pub fn GdipCreateFontFamilyFromName(
