@@ -14,7 +14,8 @@
 
 | 场景 | 任务栏实机效果 |
 | :--- | :--- |
-| **开市股票行情（常驻分批展示）** | ![任务栏实时股票行情](docs/screenshots/taskbar-stock.png) |
+| **网易云实时歌词（放歌时常驻展示）** | ![任务栏网易云实时歌词](docs/screenshots/taskbar-lyrics.png) |
+| **开市股票行情（不放歌时常驻分批展示）** | ![任务栏实时股票行情](docs/screenshots/taskbar-stock.png) |
 | **AI 任务执行通知（极简展示）** | ![任务栏 AI 执行通知](docs/screenshots/taskbar-ai-notify.png) |
 | **微信新消息通知（事件抢占）** | ![任务栏微信新消息通知](docs/screenshots/taskbar-wechat-notify.png) |
 
