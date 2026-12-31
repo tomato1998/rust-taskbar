@@ -1,3 +1,4 @@
+use crate::collectors::wechat::parse_toast_xml;
 use crate::config::AppConfig;
 use crate::model::{
     DisplayItem, InterruptEvent, ModuleId, ModuleSnapshot, SpanTone, StateHub, TextSpan,
@@ -5,7 +6,7 @@ use crate::model::{
 use crate::sqlite_ro;
 use crate::win_util::{enumerate_titled_windows, epoch_secs, get_tick_ms, TopLevelWindowInfo};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -66,6 +67,7 @@ pub struct AiTaskEntry {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AiRunState {
+    WaitingApproval,
     Thinking,
     Running,
     Done,
@@ -76,9 +78,13 @@ pub enum AiRunState {
 impl AiRunState {
     pub fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
+            "waiting" | "approval" | "pending" | "input" | "awaiting_input"
+            | "waiting_approval" => Self::WaitingApproval,
             "thinking" | "reasoning" | "planning" => Self::Thinking,
-            "running" | "active" | "working" | "executing" => Self::Running,
-            "done" | "completed" | "finished" | "success" => Self::Done,
+            "running" | "active" | "working" | "executing" | "queued" | "in_progress" => {
+                Self::Running
+            }
+            "done" | "completed" | "finished" | "success" | "succeeded" => Self::Done,
             "error" | "failed" | "fail" => Self::Error,
             _ => Self::Idle,
         }
@@ -86,6 +92,7 @@ impl AiRunState {
 
     pub fn zh_label(self) -> &'static str {
         match self {
+            Self::WaitingApproval => "待确认",
             Self::Thinking => "思考中",
             Self::Running => "执行中",
             Self::Done => "已完成",
@@ -95,7 +102,7 @@ impl AiRunState {
     }
 
     pub fn is_busy(self) -> bool {
-        matches!(self, Self::Thinking | Self::Running)
+        matches!(self, Self::WaitingApproval | Self::Thinking | Self::Running)
     }
 }
 
@@ -154,11 +161,17 @@ impl AiHookStore {
                 .unwrap_or((15, false, false));
             hub.push_interrupt(InterruptEvent {
                 module: ModuleId::AiTasks,
-                badge: "AI".to_string(),
+                badge: if status == AiRunState::WaitingApproval {
+                    "AI 待确认".to_string()
+                } else {
+                    "AI".to_string()
+                },
                 badge_color: if status == AiRunState::Error {
                     0xFFEF_4444
                 } else if status == AiRunState::Done {
                     0xFF10_B981
+                } else if status == AiRunState::WaitingApproval {
+                    0xFFF5_9E0B
                 } else {
                     ModuleId::AiTasks.default_badge_color()
                 },
@@ -195,6 +208,8 @@ pub fn normalize_tool_meta(tool: &str) -> (String, u32, String) {
             0xFF60_A5FA,
             "DeepSeek Harness".to_string(),
         )
+    } else if t.contains("t3code") || t.contains("t3 code") || t.contains("t3-code") || t == "t3" {
+        ("T3 Code".to_string(), 0xFF8B_5CF6, "T3 Code".to_string())
     } else if t.contains("claude") {
         ("Claude".to_string(), 0xFFF5_9E0B, "claude".to_string())
     } else if t.contains("codex") {
@@ -254,6 +269,7 @@ pub fn spawn_ai_collector(
     std::thread::spawn(move || {
         let mut last_sig = String::new();
         let mut tracker = ActivityTracker::default();
+        let mut t3_monitor = T3CodeMonitor::new();
         while !stop.load(Ordering::Relaxed) {
             let ai_cfg = cfg
                 .read()
@@ -270,6 +286,7 @@ pub fn spawn_ai_collector(
             let mut merged: Vec<AiTaskEntry> = hooks.active_entries();
             let hooked_tools: Vec<String> = merged.iter().map(|e| e.tool_label.clone()).collect();
             let win_secs = ai_cfg.active_window_secs.clamp(5, 180);
+            let mut pushed_direct_event = false;
 
             if ai_cfg.watch_antigravity && !hooked_tools.iter().any(|t| t == "Antigravity") {
                 if let Some(e) = detect_antigravity(&windows, &mut tracker, win_secs, ai_cfg.show_idle_tools) {
@@ -291,17 +308,35 @@ pub fn spawn_ai_collector(
                     merged.push(e);
                 }
             }
+            if ai_cfg.watch_t3code && !hooked_tools.iter().any(|t| t == "T3 Code") {
+                let (t3_entry, t3_events) = t3_monitor.poll(
+                    &windows,
+                    win_secs,
+                    ai_cfg.show_idle_tools,
+                    ai_cfg.playback.notify_secs,
+                    ai_cfg.show_thinking,
+                    ai_cfg.show_quota,
+                );
+                for ev in t3_events {
+                    hub.push_interrupt(ev);
+                    pushed_direct_event = true;
+                }
+                if let Some(e) = t3_entry {
+                    merged.push(e);
+                }
+            }
 
-            // Active/Thinking tasks first; hide idle tools unless explicitly enabled
+            // Active/Thinking/Waiting tasks first; hide idle tools unless explicitly enabled
             if !ai_cfg.show_idle_tools {
                 merged.retain(|e| e.status.is_busy() || e.status == AiRunState::Error);
             }
             merged.sort_by_key(|e| match e.status {
-                AiRunState::Thinking => 0,
-                AiRunState::Running => 1,
-                AiRunState::Error => 2,
-                AiRunState::Done => 3,
-                AiRunState::Idle => 4,
+                AiRunState::WaitingApproval => 0,
+                AiRunState::Thinking => 1,
+                AiRunState::Running => 2,
+                AiRunState::Error => 3,
+                AiRunState::Done => 4,
+                AiRunState::Idle => 5,
             });
 
             let has_running = merged.iter().any(|e| e.status.is_busy());
@@ -349,6 +384,8 @@ pub fn spawn_ai_collector(
                     }
                 }
                 on_updated();
+            } else if pushed_direct_event {
+                on_updated();
             }
 
             sleep_ms(&stop, 2000);
@@ -373,6 +410,7 @@ fn format_ai_item(entry: &AiTaskEntry, show_thinking: bool, show_quota: bool) ->
     ));
 
     let status_tone = match entry.status {
+        AiRunState::WaitingApproval => SpanTone::Warning,
         AiRunState::Thinking => SpanTone::Warning,
         AiRunState::Running => SpanTone::Accent,
         AiRunState::Done => SpanTone::Custom(0xFF10_B981),
@@ -390,8 +428,14 @@ fn format_ai_item(entry: &AiTaskEntry, show_thinking: bool, show_quota: bool) ->
         spans.push(TextSpan::bold(entry.status.zh_label(), status_tone));
     }
 
-    // Keep AI bar ultra-concise: only append a strictly truncated detail when opted in.
-    if show_thinking {
+    // Keep running AI bar concise; always include short summary for terminal/approval notifications
+    // (Done / Error / WaitingApproval) or when `show_thinking` is explicitly enabled.
+    let show_detail = show_thinking
+        || matches!(
+            entry.status,
+            AiRunState::WaitingApproval | AiRunState::Done | AiRunState::Error
+        );
+    if show_detail {
         let raw_detail = if !entry.thinking.is_empty() {
             entry.thinking.as_str()
         } else if !entry.step.is_empty() {
@@ -401,7 +445,7 @@ fn format_ai_item(entry: &AiTaskEntry, show_thinking: bool, show_quota: bool) ->
         };
         if !raw_detail.trim().is_empty() {
             spans.push(TextSpan::secondary(" · "));
-            spans.push(TextSpan::primary(truncate_chars(raw_detail.trim(), 12)));
+            spans.push(TextSpan::primary(truncate_chars(raw_detail.trim(), 16)));
         }
     }
     if show_quota && !entry.quota.is_empty() {
@@ -781,6 +825,521 @@ fn detect_cursor(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct T3RunRow {
+    run_id: String,
+    status: String,
+    title: String,
+    provider: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct T3ReqRow {
+    req_id: String,
+    kind: String,
+    title: String,
+}
+
+#[derive(Debug, Clone)]
+struct T3CodeDiff {
+    active_entry: Option<AiTaskEntry>,
+    notifications: Vec<AiTaskEntry>,
+}
+
+/// Pure-logic state tracker for T3 Code runs and pending approval/input requests.
+/// Separates state diffing from filesystem/SQLite I/O for deterministic unit testing.
+#[derive(Default)]
+struct T3CodeTracker {
+    seeded: bool,
+    known_run_status: HashMap<String, String>,
+    known_pending_reqs: HashSet<String>,
+}
+
+impl T3CodeTracker {
+    fn ingest(
+        &mut self,
+        runs: &[T3RunRow],
+        reqs: &[T3ReqRow],
+        recent_write: bool,
+    ) -> T3CodeDiff {
+        if !self.seeded {
+            self.seeded = true;
+            for r in runs {
+                self.known_run_status
+                    .insert(r.run_id.clone(), normalize_t3_status(&r.status));
+            }
+            for q in reqs {
+                self.known_pending_reqs.insert(q.req_id.clone());
+            }
+            return T3CodeDiff {
+                active_entry: None,
+                notifications: Vec::new(),
+            };
+        }
+
+        let mut notifications = Vec::new();
+        let mut active_entry = None;
+
+        // 1. Check newly arrived pending runtime requests (approvals / questions)
+        let current_req_ids: HashSet<String> = reqs.iter().map(|q| q.req_id.clone()).collect();
+        for q in reqs {
+            if !self.known_pending_reqs.contains(&q.req_id) {
+                let kind_zh = t3_request_kind_zh(&q.kind);
+                let detail = if q.title.trim().is_empty() {
+                    kind_zh.to_string()
+                } else {
+                    format!("{kind_zh}: {}", q.title.trim())
+                };
+                notifications.push(make_t3_entry(
+                    &format!("t3::req::{}", q.req_id),
+                    AiRunState::WaitingApproval,
+                    &detail,
+                    "",
+                ));
+            }
+        }
+        self.known_pending_reqs = current_req_ids;
+
+        if let Some(q) = reqs.first() {
+            let kind_zh = t3_request_kind_zh(&q.kind);
+            let detail = if q.title.trim().is_empty() {
+                kind_zh.to_string()
+            } else {
+                q.title.trim().to_string()
+            };
+            active_entry = Some(make_t3_entry(
+                "auto::T3Code",
+                AiRunState::WaitingApproval,
+                &detail,
+                kind_zh,
+            ));
+        }
+
+        // 2. Check run status transitions (new run started / completed / failed)
+        for r in runs {
+            let norm = normalize_t3_status(&r.status);
+            let prev = self.known_run_status.get(&r.run_id).map(|s| s.as_str());
+            let changed = prev != Some(norm.as_str());
+            if changed {
+                match norm.as_str() {
+                    "completed" => {
+                        notifications.push(make_t3_entry(
+                            &format!("t3::done::{}", r.run_id),
+                            AiRunState::Done,
+                            &r.title,
+                            &r.provider,
+                        ));
+                    }
+                    "failed" => {
+                        notifications.push(make_t3_entry(
+                            &format!("t3::err::{}", r.run_id),
+                            AiRunState::Error,
+                            &r.title,
+                            &r.provider,
+                        ));
+                    }
+                    "running" => {
+                        notifications.push(make_t3_entry(
+                            &format!("t3::run::{}", r.run_id),
+                            AiRunState::Running,
+                            &r.title,
+                            &r.provider,
+                        ));
+                    }
+                    _ => {}
+                }
+                self.known_run_status.insert(r.run_id.clone(), norm.clone());
+            }
+            if active_entry.is_none() && norm == "running" && (changed || recent_write) {
+                active_entry = Some(make_t3_entry(
+                    "auto::T3Code",
+                    AiRunState::Running,
+                    &r.title,
+                    &r.provider,
+                ));
+            }
+        }
+
+        T3CodeDiff {
+            active_entry,
+            notifications,
+        }
+    }
+}
+
+fn normalize_t3_status(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "running" | "queued" | "in_progress" | "active" | "starting" => "running".to_string(),
+        "completed" | "done" | "succeeded" | "success" | "finished" => "completed".to_string(),
+        "failed" | "error" | "errored" => "failed".to_string(),
+        "canceled" | "cancelled" | "aborted" | "interrupted" => "canceled".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn t3_request_kind_zh(kind: &str) -> &'static str {
+    let k = kind.trim().to_ascii_lowercase();
+    if k.contains("approv") || k.contains("perm") || k.contains("command") {
+        "等待授权"
+    } else if k.contains("question") || k.contains("input") || k.contains("user") {
+        "等待回复"
+    } else {
+        "需要确认"
+    }
+}
+
+fn make_t3_entry(key: &str, status: AiRunState, title: &str, provider: &str) -> AiTaskEntry {
+    let clean_title = title.trim();
+    let task = if clean_title.is_empty() {
+        "T3 Code 任务".to_string()
+    } else {
+        truncate_chars(clean_title, 26)
+    };
+    let quota = if provider.trim().is_empty() {
+        String::new()
+    } else {
+        truncate_chars(provider.trim(), 12)
+    };
+    AiTaskEntry {
+        key: key.to_string(),
+        tool_label: "T3 Code".to_string(),
+        tool_color: 0xFF8B_5CF6,
+        process_name: "T3 Code".to_string(),
+        task,
+        step: String::new(),
+        thinking: String::new(),
+        quota,
+        status,
+        progress: None,
+        expires_at_epoch: epoch_secs() + 15,
+    }
+}
+
+fn build_t3_interrupt(
+    entry: &AiTaskEntry,
+    notify_secs: u32,
+    show_thinking: bool,
+    show_quota: bool,
+) -> InterruptEvent {
+    let (badge, badge_color) = match entry.status {
+        AiRunState::WaitingApproval => ("AI 待确认".to_string(), 0xFFF5_9E0B),
+        AiRunState::Done => ("AI 完成".to_string(), 0xFF10_B981),
+        AiRunState::Error => ("AI 失败".to_string(), 0xFFEF_4444),
+        _ => ("AI".to_string(), ModuleId::AiTasks.default_badge_color()),
+    };
+    InterruptEvent {
+        module: ModuleId::AiTasks,
+        badge,
+        badge_color,
+        item: format_ai_item(entry, show_thinking, show_quota),
+        items: Vec::new(),
+        duration_secs: notify_secs,
+        priority_override: 0,
+        play_sound: false,
+    }
+}
+
+/// Dual-channel T3 Code monitor:
+/// 1. Native `~/.t3/userdata/statev2.sqlite` projection watcher (works even when OS notifications are off).
+/// 2. Windows Toast Notification DB (`wpndatabase.db`) watcher for T3 Code desktop notifications.
+struct T3CodeMonitor {
+    db_path: Option<PathBuf>,
+    last_db_sig: u64,
+    last_db_change: Option<Instant>,
+    pending_snapshot: bool,
+    last_snapshot_at: Option<Instant>,
+    tracker: T3CodeTracker,
+    cached_active: Option<AiTaskEntry>,
+    wpn_db: Option<PathBuf>,
+    last_wpn_mtime: Option<SystemTime>,
+    last_wpn_id: i64,
+}
+
+impl T3CodeMonitor {
+    fn new() -> Self {
+        let db_path = std::env::var("USERPROFILE").ok().map(|home| {
+            PathBuf::from(home)
+                .join(".t3")
+                .join("userdata")
+                .join("statev2.sqlite")
+        });
+        let wpn_db = std::env::var("LOCALAPPDATA").ok().map(|local| {
+            PathBuf::from(local)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Notifications")
+                .join("wpndatabase.db")
+        });
+        let last_wpn_id = wpn_db
+            .as_deref()
+            .and_then(query_wpn_max_id)
+            .unwrap_or(0);
+        let last_wpn_mtime = wpn_db.as_deref().and_then(latest_db_mtime);
+
+        let mut m = Self {
+            db_path,
+            last_db_sig: 0,
+            last_db_change: None,
+            pending_snapshot: false,
+            last_snapshot_at: None,
+            tracker: T3CodeTracker::default(),
+            cached_active: None,
+            wpn_db,
+            last_wpn_mtime,
+            last_wpn_id,
+        };
+        // Seed baseline on startup so historical runs never emit false alerts
+        if let Some(ref p) = m.db_path {
+            if p.exists() {
+                m.last_db_sig = sqlite_with_wal_sig(p);
+                if let Some((runs, reqs)) = query_t3_state(p) {
+                    let _ = m.tracker.ingest(&runs, &reqs, false);
+                }
+                m.last_snapshot_at = Some(Instant::now());
+            }
+        }
+        m
+    }
+
+    fn poll(
+        &mut self,
+        windows: &[TopLevelWindowInfo],
+        active_window_secs: u64,
+        show_idle: bool,
+        notify_secs: u32,
+        show_thinking: bool,
+        show_quota: bool,
+    ) -> (Option<AiTaskEntry>, Vec<InterruptEvent>) {
+        let mut events = Vec::new();
+
+        // Channel 1: `~/.t3/userdata/statev2.sqlite` + `-wal`
+        if let Some(ref db_path) = self.db_path {
+            if db_path.exists() {
+                let cur_sig = sqlite_with_wal_sig(db_path);
+                if cur_sig != 0 && cur_sig != self.last_db_sig {
+                    self.last_db_sig = cur_sig;
+                    self.last_db_change = Some(Instant::now());
+                    self.pending_snapshot = true;
+                }
+
+                let should_query = !self.tracker.seeded
+                    || (self.pending_snapshot
+                        && (self
+                            .last_snapshot_at
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+                            || self
+                                .last_db_change
+                                .is_some_and(|t| t.elapsed() >= Duration::from_millis(1500))));
+
+                if should_query {
+                    self.pending_snapshot = false;
+                    self.last_snapshot_at = Some(Instant::now());
+                    let recent_write = self.last_db_change.is_some_and(|t| {
+                        t.elapsed() <= Duration::from_secs(active_window_secs)
+                    });
+                    if let Some((runs, reqs)) = query_t3_state(db_path) {
+                        let diff = self.tracker.ingest(&runs, &reqs, recent_write);
+                        self.cached_active = diff.active_entry;
+                        for notif in diff.notifications {
+                            events.push(build_t3_interrupt(
+                                &notif,
+                                notify_secs,
+                                show_thinking,
+                                show_quota,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Expire stale running status if WAL has been completely quiet past `active_window_secs`
+        if let Some(ref active) = self.cached_active {
+            if active.status == AiRunState::Running
+                && !self
+                    .last_db_change
+                    .is_some_and(|t| t.elapsed() <= Duration::from_secs(active_window_secs))
+            {
+                self.cached_active = None;
+            }
+        }
+
+        // Channel 2: Windows Toast Notification DB (`wpndatabase.db`) for T3 Code desktop toasts
+        if let Some(ref wpn_path) = self.wpn_db {
+            let cur_mtime = latest_db_mtime(wpn_path);
+            if cur_mtime.is_some() && cur_mtime != self.last_wpn_mtime {
+                self.last_wpn_mtime = cur_mtime;
+                if let Some(toasts) = query_new_t3_toast_notifications(wpn_path, self.last_wpn_id) {
+                    for (id, payload_xml) in toasts {
+                        if id > self.last_wpn_id {
+                            self.last_wpn_id = id;
+                        }
+                        if let Some(entry) = parse_t3_toast_entry(id, &payload_xml) {
+                            events.push(build_t3_interrupt(
+                                &entry,
+                                notify_secs,
+                                true,
+                                show_quota,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        let entry = if let Some(ref active) = self.cached_active {
+            Some(active.clone())
+        } else if show_idle {
+            find_window_title(windows, "t3 code")
+                .map(|title| make_t3_entry("auto::T3Code", AiRunState::Idle, &title, ""))
+        } else {
+            None
+        };
+
+        (entry, events)
+    }
+}
+
+fn sqlite_with_wal_sig(db: &Path) -> u64 {
+    let mut s = db.as_os_str().to_os_string();
+    s.push("-wal");
+    let wal = PathBuf::from(s);
+    file_change_signature(db).wrapping_add(file_change_signature(&wal).wrapping_mul(13))
+}
+
+fn query_t3_state(db: &Path) -> Option<(Vec<T3RunRow>, Vec<T3ReqRow>)> {
+    let sql = "SELECT 'run', r.run_id, COALESCE(r.status, ''), COALESCE(t.title, ''), COALESCE(r.provider, '') \
+               FROM (SELECT run_id, thread_id, status, provider, rowid FROM orchestration_v2_projection_runs ORDER BY rowid DESC LIMIT 8) r \
+               LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id \
+               UNION ALL \
+               SELECT 'req', q.runtime_request_id, COALESCE(q.kind, ''), COALESCE(t.title, ''), COALESCE(q.status, '') \
+               FROM orchestration_v2_projection_runtime_requests q \
+               LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = q.thread_id \
+               WHERE q.resolved_at IS NULL \
+                 AND LOWER(COALESCE(q.status, 'pending')) NOT IN ('resolved', 'completed', 'canceled', 'cancelled', 'dismissed')";
+    let rows = sqlite_ro::query_snapshot_rows(db, "t3_state", sql).ok()?;
+    let mut runs = Vec::new();
+    let mut reqs = Vec::new();
+    for r in rows {
+        if r.len() < 5 {
+            continue;
+        }
+        let kind = r[0].as_deref().unwrap_or("");
+        let id = r[1].clone().unwrap_or_default();
+        if id.is_empty() {
+            continue;
+        }
+        let col2 = r[2].clone().unwrap_or_default();
+        let col3 = r[3].clone().unwrap_or_default();
+        let col4 = r[4].clone().unwrap_or_default();
+        if kind == "run" {
+            runs.push(T3RunRow {
+                run_id: id,
+                status: col2,
+                title: col3,
+                provider: col4,
+            });
+        } else if kind == "req" {
+            reqs.push(T3ReqRow {
+                req_id: id,
+                kind: col2,
+                title: col3,
+            });
+        }
+    }
+    Some((runs, reqs))
+}
+
+fn latest_db_mtime(db: &Path) -> Option<SystemTime> {
+    let mut best = fs::metadata(db).ok().and_then(|m| m.modified().ok());
+    let mut wal_s = db.as_os_str().to_os_string();
+    wal_s.push("-wal");
+    if let Ok(m) = fs::metadata(PathBuf::from(wal_s)) {
+        if let Ok(mt) = m.modified() {
+            best = Some(match best {
+                Some(b) if b > mt => b,
+                _ => mt,
+            });
+        }
+    }
+    best
+}
+
+fn query_wpn_max_id(db: &Path) -> Option<i64> {
+    let rows = sqlite_ro::query_snapshot_rows(
+        db,
+        "wpn_t3_max",
+        "SELECT COALESCE(MAX(Id), 0) FROM Notification",
+    )
+    .ok()?;
+    rows.first()?
+        .first()?
+        .as_deref()?
+        .parse::<i64>()
+        .ok()
+}
+
+fn query_new_t3_toast_notifications(db: &Path, after_id: i64) -> Option<Vec<(i64, String)>> {
+    let sql = format!(
+        "SELECT DISTINCT n.Id, n.Payload FROM Notification n \
+         JOIN NotificationHandler h ON n.HandlerId = h.RecordId \
+         LEFT JOIN HandlerAssets a ON a.HandlerId = h.RecordId AND a.AssetKey = 'DisplayName' \
+         WHERE n.Id > {after_id} AND (\
+             LOWER(h.PrimaryId) LIKE '%t3code%' OR \
+             LOWER(h.PrimaryId) LIKE '%t3 code%' OR \
+             LOWER(h.PrimaryId) LIKE '%t3tools%' OR \
+             LOWER(COALESCE(a.AssetValue, '')) LIKE '%t3 code%' OR \
+             LOWER(COALESCE(a.AssetValue, '')) LIKE '%t3code%'\
+         ) ORDER BY n.Id ASC LIMIT 8"
+    );
+    let rows = sqlite_ro::query_snapshot_rows(db, "wpn_t3", &sql).ok()?;
+    let mut out = Vec::new();
+    for r in rows {
+        if r.len() >= 2 {
+            if let Some(id) = r[0].as_deref().and_then(|s| s.parse::<i64>().ok()) {
+                out.push((id, r[1].clone().unwrap_or_default()));
+            }
+        }
+    }
+    Some(out)
+}
+
+fn parse_t3_toast_entry(id: i64, xml: &str) -> Option<AiTaskEntry> {
+    let (head, body) = parse_toast_xml(xml);
+    let combined = format!("{head} {body}").trim().to_string();
+    if combined.is_empty() {
+        return None;
+    }
+    let low = combined.to_ascii_lowercase();
+    let status = if low.contains("approv")
+        || low.contains("permission")
+        || low.contains("question")
+        || low.contains("input")
+        || combined.contains("授权")
+        || combined.contains("确认")
+        || combined.contains("回答")
+    {
+        AiRunState::WaitingApproval
+    } else if low.contains("fail") || low.contains("error") || combined.contains("失败") {
+        AiRunState::Error
+    } else if low.contains("done")
+        || low.contains("finish")
+        || low.contains("complete")
+        || low.contains("ready")
+        || combined.contains("完成")
+    {
+        AiRunState::Done
+    } else {
+        AiRunState::Running
+    };
+    let summary = if !body.trim().is_empty() {
+        body.trim()
+    } else {
+        head.trim()
+    };
+    Some(make_t3_entry(&format!("t3::wpn::{id}"), status, summary, ""))
+}
+
 fn find_window_title(windows: &[TopLevelWindowInfo], proc_needle: &str) -> Option<String> {
     let n = proc_needle.to_ascii_lowercase();
     windows
@@ -910,5 +1469,73 @@ mod tests {
             extract_focus_from_transcript_line(line),
             Some((false, "Running live tests".to_string()))
         );
+    }
+
+    #[test]
+    fn t3code_tracker_seeds_silently_then_emits_done_error_and_approval() {
+        let mut tr = T3CodeTracker::default();
+        let initial_runs = vec![
+            T3RunRow {
+                run_id: "r1".into(),
+                status: "running".into(),
+                title: "本地启动 harness".into(),
+                provider: "antigravity".into(),
+            },
+            T3RunRow {
+                run_id: "r0".into(),
+                status: "completed".into(),
+                title: "旧任务".into(),
+                provider: "codex".into(),
+            },
+        ];
+        // Startup baseline must NOT fire notifications for existing rows
+        let seed = tr.ingest(&initial_runs, &[], false);
+        assert!(seed.notifications.is_empty());
+        assert!(seed.active_entry.is_none());
+
+        // Pending approval request appears -> immediate WaitingApproval notification
+        let reqs = vec![T3ReqRow {
+            req_id: "req1".into(),
+            kind: "command_approval".into(),
+            title: "本地启动 harness".into(),
+        }];
+        let d1 = tr.ingest(&initial_runs, &reqs, true);
+        assert_eq!(d1.notifications.len(), 1);
+        assert_eq!(d1.notifications[0].status, AiRunState::WaitingApproval);
+        assert_eq!(d1.notifications[0].tool_label, "T3 Code");
+        assert_eq!(d1.active_entry.as_ref().unwrap().status, AiRunState::WaitingApproval);
+
+        // Run finishes -> immediate Done notification
+        let finished_runs = vec![
+            T3RunRow {
+                run_id: "r1".into(),
+                status: "completed".into(),
+                title: "本地启动 harness".into(),
+                provider: "antigravity".into(),
+            },
+            T3RunRow {
+                run_id: "r0".into(),
+                status: "completed".into(),
+                title: "旧任务".into(),
+                provider: "codex".into(),
+            },
+        ];
+        let d2 = tr.ingest(&finished_runs, &[], true);
+        assert_eq!(d2.notifications.len(), 1);
+        assert_eq!(d2.notifications[0].status, AiRunState::Done);
+        assert!(d2.active_entry.is_none());
+    }
+
+    #[test]
+    fn t3code_toast_xml_and_meta_normalize_correctly() {
+        let (label, _, proc_name) = normalize_tool_meta("t3code");
+        assert_eq!(label, "T3 Code");
+        assert_eq!(proc_name, "T3 Code");
+
+        let xml = r#"<toast><visual><binding template="ToastGeneric"><text>T3 Code</text><text>Task completed: 重构配置模块</text></binding></visual></toast>"#;
+        let entry = parse_t3_toast_entry(42, xml).unwrap();
+        assert_eq!(entry.tool_label, "T3 Code");
+        assert_eq!(entry.status, AiRunState::Done);
+        assert!(entry.task.contains("重构配置模块"));
     }
 }

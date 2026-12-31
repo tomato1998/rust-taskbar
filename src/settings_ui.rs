@@ -168,6 +168,7 @@ const ID_T4_AI_AGY: usize = 500;
 const ID_T4_AI_CURSOR: usize = 501;
 const ID_T4_AI_QODER: usize = 502;
 const ID_T4_AI_DSH: usize = 503;
+const ID_T4_AI_T3CODE: usize = 513;
 const ID_T4_AI_THINKING: usize = 504;
 const ID_T4_AI_QUOTA: usize = 505;
 const ID_T4_AI_IDLE: usize = 506;
@@ -410,8 +411,8 @@ fn cards_for_tab(tab: usize) -> Vec<CardDef> {
             CardDef { x, y: 332, w, h: 192, title: "收市隐藏、分批展示与高对比配色" },
         ],
         4 => vec![
-            CardDef { x, y: 78, w, h: 156, title: "AI 工具自动探测与思考 / 额度展示" },
-            CardDef { x, y: 246, w, h: 278, title: "内置本地 HTTP Hook 上报服务" },
+            CardDef { x, y: 78, w, h: 184, title: "AI 工具自动探测与思考 / 额度展示" },
+            CardDef { x, y: 274, w, h: 250, title: "内置本地 HTTP Hook 上报服务" },
         ],
         5 => vec![
             CardDef { x, y: 78, w, h: 214, title: "微信系统通知捕获与隐私脱敏" },
@@ -684,7 +685,7 @@ unsafe fn build_tab2_lyrics(st: &mut SettingsState, hinst: HINSTANCE) {
     c.push(create_label(
         st.hwnd,
         hinst,
-        "• 采用 WASAPI + 内核窗口标题无侵入检测网易云，自动拉取完整 LRC/YRC 歌词。\r\n• 进度条拖动同步：原版网易云 3.x 不向系统上报播放进度；安装社区 InfLink-rs 插件后可自动开启 ±50ms 精确拖动同步。\r\n• 若某首歌歌词匹配异常，可点击下方按钮清空本地缓存重新拉取。",
+        "• 采用纯 WASAPI + 内核窗口标题严格零 SMTC 隔离监听网易云，绝不干扰后台自动切歌下一首。\r\n• 歌词自动调用网易云完整接口（LRC + YRC 逐字兜底）并缓存到本地，下次播放秒加载。\r\n• 若某首歌歌词匹配异常，可点击下方按钮清空本地缓存重新拉取。",
         x,
         334,
         565,
@@ -829,26 +830,27 @@ unsafe fn build_tab4_ai(st: &mut SettingsState, hinst: HINSTANCE) {
 
     c.push(create_checkbox(st.hwnd, hinst, ID_T4_AI_AGY, "Antigravity (思考/步骤/模型)", x, 114, 240, 22, ai.watch_antigravity, st.font_ui));
     c.push(create_checkbox(st.hwnd, hinst, ID_T4_AI_CURSOR, "Cursor (Agent Worker)", x + 265, 114, 240, 22, ai.watch_cursor, st.font_ui));
-    c.push(create_checkbox(st.hwnd, hinst, ID_T4_AI_QODER, "Qoder CN IDE (ChatEditing)", x, 144, 240, 22, ai.watch_qoder, st.font_ui));
-    c.push(create_checkbox(st.hwnd, hinst, ID_T4_AI_DSH, "DeepSeek Harness (任务与操作)", x + 265, 144, 260, 22, ai.watch_deepseek_harness, st.font_ui));
+    c.push(create_checkbox(st.hwnd, hinst, ID_T4_AI_QODER, "Qoder CN IDE (ChatEditing)", x, 142, 240, 22, ai.watch_qoder, st.font_ui));
+    c.push(create_checkbox(st.hwnd, hinst, ID_T4_AI_DSH, "DeepSeek Harness (任务与操作)", x + 265, 142, 260, 22, ai.watch_deepseek_harness, st.font_ui));
+    c.push(create_checkbox(st.hwnd, hinst, ID_T4_AI_T3CODE, "T3 Code (任务执行 / 完成 / 待确认 / 桌面通知)", x, 170, 380, 22, ai.watch_t3code, st.font_bold));
 
-    c.push(create_checkbox(st.hwnd, hinst, ID_T4_AI_THINKING, "附带简短任务摘要(截断)", x, 178, 210, 22, ai.show_thinking, st.font_ui));
-    c.push(create_checkbox(st.hwnd, hinst, ID_T4_AI_QUOTA, "展示额度 / 模型信息", x + 215, 178, 175, 22, ai.show_quota, st.font_ui));
-    c.push(create_checkbox(st.hwnd, hinst, ID_T4_AI_IDLE, "空闲时也显示", x + 400, 178, 130, 22, ai.show_idle_tools, st.font_ui));
+    c.push(create_checkbox(st.hwnd, hinst, ID_T4_AI_THINKING, "附带简短任务摘要(截断)", x, 200, 210, 22, ai.show_thinking, st.font_ui));
+    c.push(create_checkbox(st.hwnd, hinst, ID_T4_AI_QUOTA, "展示额度 / 模型信息", x + 215, 200, 175, 22, ai.show_quota, st.font_ui));
+    c.push(create_checkbox(st.hwnd, hinst, ID_T4_AI_IDLE, "空闲时也显示", x + 400, 200, 130, 22, ai.show_idle_tools, st.font_ui));
 
-    c.push(create_label(st.hwnd, hinst, "无变化超时归零(秒):", x, 206, 130, 22, st.font_ui));
-    c.push(create_edit(st.hwnd, hinst, ID_T4_AI_WINDOW, &ai.active_window_secs.to_string(), x + 134, 202, 62, 24, st.font_ui));
-    c.push(create_label(st.hwnd, hinst, "（仅真实任务推进时展示，空闲不误报）", x + 204, 206, 280, 22, st.font_ui));
+    c.push(create_label(st.hwnd, hinst, "无变化超时归零(秒):", x, 230, 130, 22, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T4_AI_WINDOW, &ai.active_window_secs.to_string(), x + 134, 226, 62, 24, st.font_ui));
+    c.push(create_label(st.hwnd, hinst, "（仅真实任务推进时展示，空闲不误报）", x + 204, 230, 280, 22, st.font_ui));
 
     // Card 2: HTTP Hook API
-    c.push(create_checkbox(st.hwnd, hinst, ID_T4_API_EN, "启用本地 HTTP Hook 服务 (127.0.0.1)", x, 284, 265, 22, st.cfg.local_api.enabled, st.font_ui));
-    c.push(create_label(st.hwnd, hinst, "端口:", x + 280, 286, 40, 22, st.font_ui));
-    c.push(create_edit(st.hwnd, hinst, ID_T4_API_PORT, &st.cfg.local_api.port.to_string(), x + 324, 282, 66, 24, st.font_ui));
-    c.push(create_label(st.hwnd, hinst, "Token(可选):", x, 318, 86, 22, st.font_ui));
-    c.push(create_edit(st.hwnd, hinst, ID_T4_API_TOKEN, &st.cfg.local_api.auth_token, x + 90, 314, 300, 24, st.font_ui));
+    c.push(create_checkbox(st.hwnd, hinst, ID_T4_API_EN, "启用本地 HTTP Hook 服务 (127.0.0.1)", x, 312, 265, 22, st.cfg.local_api.enabled, st.font_ui));
+    c.push(create_label(st.hwnd, hinst, "端口:", x + 280, 314, 40, 22, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T4_API_PORT, &st.cfg.local_api.port.to_string(), x + 324, 310, 66, 24, st.font_ui));
+    c.push(create_label(st.hwnd, hinst, "Token(可选):", x, 344, 86, 22, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T4_API_TOKEN, &st.cfg.local_api.auth_token, x + 90, 340, 300, 24, st.font_ui));
 
     let sample = format!(
-        "PowerShell Hook 示例（支持 thinking 思考与 quota 额度字段）:\r\nInvoke-RestMethod -Method Post -Uri http://127.0.0.1:{}/api/ai/status `\r\n  -ContentType 'application/json; charset=utf-8' `\r\n  -Body '{{\"tool\":\"antigravity\",\"task\":\"重构模块\",\"thinking\":\"分析边界条件\",\"quota\":\"额度 86%\",\"status\":\"thinking\",\"progress\":65}}'",
+        "PowerShell Hook 示例（支持 thinking 思考与 quota 额度字段）:\r\nInvoke-RestMethod -Method Post -Uri http://127.0.0.1:{}/api/ai/status `\r\n  -ContentType 'application/json; charset=utf-8' `\r\n  -Body '{{\"tool\":\"t3code\",\"task\":\"重构模块\",\"thinking\":\"分析边界条件\",\"quota\":\"额度 86%\",\"status\":\"thinking\",\"progress\":65}}'",
         st.cfg.local_api.port
     );
     let s = st.dpi_scale;
@@ -858,9 +860,9 @@ unsafe fn build_tab4_ai(st: &mut SettingsState, hinst: HINSTANCE) {
         to_wide(&sample).as_ptr(),
         WS_CHILD | ES_MULTILINE as u32 | ES_READONLY as u32 | WS_VSCROLL,
         sc(x, s),
-        sc(352, s),
+        sc(376, s),
         sc(570, s),
-        sc(150, s),
+        sc(132, s),
         st.hwnd,
         0 as _,
         hinst,
@@ -1381,7 +1383,7 @@ unsafe fn paint_fluent_chrome(st: &SettingsState, hdc: HDC, rc: &RECT) {
     );
     gp_draw_text(
         g,
-        "v0.3.4 · 任务栏信息条",
+        "v0.3.5 · 任务栏信息条",
         18.0 * s,
         44.0 * s,
         164.0 * s,
@@ -2100,6 +2102,7 @@ unsafe fn handle_command(st: &mut SettingsState, id: usize, code: u16) {
             st.cfg.modules.ai_tasks.watch_cursor = get_checked(st, 4, ID_T4_AI_CURSOR);
             st.cfg.modules.ai_tasks.watch_qoder = get_checked(st, 4, ID_T4_AI_QODER);
             st.cfg.modules.ai_tasks.watch_deepseek_harness = get_checked(st, 4, ID_T4_AI_DSH);
+            st.cfg.modules.ai_tasks.watch_t3code = get_checked(st, 4, ID_T4_AI_T3CODE);
             st.cfg.modules.ai_tasks.show_thinking = get_checked(st, 4, ID_T4_AI_THINKING);
             st.cfg.modules.ai_tasks.show_quota = get_checked(st, 4, ID_T4_AI_QUOTA);
             st.cfg.modules.ai_tasks.show_idle_tools = get_checked(st, 4, ID_T4_AI_IDLE);

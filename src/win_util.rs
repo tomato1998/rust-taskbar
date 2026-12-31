@@ -277,6 +277,37 @@ pub fn find_process_window_title_any(proc_name_exact: &str) -> Option<String> {
     pick_best_player_window_title(&ctx.candidates)
 }
 
+/// Passively checks whether any top-level window belongs to `proc_name_exact`
+/// (including hidden / minimized / untitled windows), with zero cross-process messages.
+pub fn has_process_window(proc_name_exact: &str) -> bool {
+    struct Ctx {
+        needle: String,
+        found: bool,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        let ctx = &mut *(lparam as *mut Ctx);
+        if let Some(pname) = get_process_name(pid) {
+            if pname.eq_ignore_ascii_case(&ctx.needle) {
+                ctx.found = true;
+                return 0;
+            }
+        }
+        1
+    }
+
+    let mut ctx = Ctx {
+        needle: proc_name_exact.to_string(),
+        found: false,
+    };
+    unsafe {
+        EnumWindows(Some(enum_cb), &mut ctx as *mut _ as LPARAM);
+    }
+    ctx.found
+}
+
 fn is_ignored_helper_window(cls: &str, title: &str) -> bool {
     let cl = cls.to_ascii_lowercase();
     let tl = title.to_ascii_lowercase();
