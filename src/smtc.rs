@@ -243,7 +243,7 @@ unsafe fn read_session(
         com_release(pb_info);
     }
 
-    // [8] GetTimelineProperties -> [10] get_Position (i64, 100ns units, broker-cached)
+    // [8] GetTimelineProperties -> [10] get_Position (i64, 100ns), [11] get_LastUpdatedTime (FILETIME 100ns)
     let mut pos_ms = 0i64;
     let mut tl: *mut c_void = ptr::null_mut();
     let get_tl_fn: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult =
@@ -252,8 +252,21 @@ unsafe fn read_session(
         let mut pos_100ns = 0i64;
         let get_pos_fn: unsafe extern "system" fn(*mut c_void, *mut i64) -> Hresult =
             vtable_fn(tl, 10);
-        if get_pos_fn(tl, &mut pos_100ns) >= 0 {
-            pos_ms = (pos_100ns / 10_000).max(0);
+        if get_pos_fn(tl, &mut pos_100ns) >= 0 && pos_100ns > 0 {
+            let base_ms = pos_100ns / 10_000;
+            let mut extra_ms = 0i64;
+            if is_playing {
+                let mut last_upd_100ns = 0i64;
+                let get_upd_fn: unsafe extern "system" fn(*mut c_void, *mut i64) -> Hresult =
+                    vtable_fn(tl, 11);
+                if get_upd_fn(tl, &mut last_upd_100ns) >= 0 && last_upd_100ns > 0 {
+                    let now_ft = current_filetime_100ns();
+                    if now_ft > last_upd_100ns {
+                        extra_ms = ((now_ft - last_upd_100ns) / 10_000).clamp(0, 15_000);
+                    }
+                }
+            }
+            pos_ms = (base_ms + extra_ms).max(0);
         }
         com_release(tl);
     }
@@ -395,6 +408,15 @@ unsafe fn await_async_operation(op: *mut c_void, timeout: Duration) -> Option<*m
     let _ = close_fn(async_info);
     com_release(async_info);
     out
+}
+
+fn current_filetime_100ns() -> i64 {
+    // Unix epoch (1970-01-01) is 11644473600 seconds after Windows FILETIME epoch (1601-01-01).
+    const EPOCH_DIFF_100NS: i64 = 116_444_736_000_000_000;
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_nanos() / 100) as i64 + EPOCH_DIFF_100NS)
+        .unwrap_or(0)
 }
 
 unsafe fn create_hstring(api: &CombaseApi, s: &str) -> Option<Hstring> {

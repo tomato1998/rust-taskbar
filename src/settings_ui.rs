@@ -684,7 +684,7 @@ unsafe fn build_tab2_lyrics(st: &mut SettingsState, hinst: HINSTANCE) {
     c.push(create_label(
         st.hwnd,
         hinst,
-        "• 采用 Windows 音频引擎 (WASAPI) + 内核窗口标题无侵入检测网易云播放与切歌，零干扰后台自动下一首。\r\n• 播放音乐时常驻展示歌词（P90），不放歌自动切到开市股票或常驻待办；左键点击任务栏条可弹出总览面板。\r\n• 若某首歌歌词匹配异常，可点击下方按钮清空本地缓存重新拉取。",
+        "• 采用 WASAPI + 内核窗口标题无侵入检测网易云，自动拉取完整 LRC/YRC 歌词。\r\n• 进度条拖动同步：原版网易云 3.x 不向系统上报播放进度；安装社区 InfLink-rs 插件后可自动开启 ±50ms 精确拖动同步。\r\n• 若某首歌歌词匹配异常，可点击下方按钮清空本地缓存重新拉取。",
         x,
         334,
         565,
@@ -1381,7 +1381,7 @@ unsafe fn paint_fluent_chrome(st: &SettingsState, hdc: HDC, rc: &RECT) {
     );
     gp_draw_text(
         g,
-        "v0.3.2 · 任务栏信息条",
+        "v0.3.3 · 任务栏信息条",
         18.0 * s,
         44.0 * s,
         164.0 * s,

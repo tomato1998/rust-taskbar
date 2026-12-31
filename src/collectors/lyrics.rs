@@ -76,8 +76,8 @@ pub fn spawn_lyrics_collector(
                 continue;
             }
 
-            // Poll NetEase via 100% passive WASAPI + kernel window title (ZERO SMTC interaction!)
-            if last_smtc_poll.elapsed() >= Duration::from_millis(1200) {
+            // Poll NetEase via WASAPI + passive window title (+ broker-only SMTC timeline when available)
+            if last_smtc_poll.elapsed() >= Duration::from_millis(800) {
                 last_smtc_poll = Instant::now();
                 cached_media = poll_media_state(prefer_netease_only, &mut last_netease_sound_at);
             }
@@ -225,11 +225,25 @@ fn poll_media_state(
                 }
                 None => false,
             };
+            // Also check OS-broker SMTC TimelineProperties (ZERO TryGetMediaPropertiesAsync into cloudmusic.exe!).
+            // If InfLink-rs or a newer NetEase build reports real position_ms > 0, dragging the seek bar syncs immediately!
+            let smtc_pos_ms = if is_playing {
+                smtc::poll_smtc_sessions(false)
+                    .into_iter()
+                    .find(|s| {
+                        let low = s.app_id.to_ascii_lowercase();
+                        low.contains("cloudmusic") || low.contains("netease")
+                    })
+                    .map(|s| s.position_ms)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
             return Some(MediaState {
                 title,
                 artist,
                 is_playing,
-                position_ms: 0,
+                position_ms: smtc_pos_ms,
                 sampled_at: Instant::now(),
                 is_netease: true,
             });
@@ -387,27 +401,69 @@ fn search_netease_song_id(title: &str, artist: &str) -> Option<u64> {
         format!("{title} {artist}")
     };
     let url = format!(
-        "https://music.163.com/api/search/get/web?s={}&type=1&limit=3",
+        "https://music.163.com/api/search/get/web?s={}&type=1&limit=6",
         url_encode(&q)
     );
     let body = http_get_utf8(
         &url,
-        &[("Referer", "https://music.163.com/")],
-        4000,
+        &[
+            ("Referer", "https://music.163.com/"),
+            ("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"),
+        ],
+        4500,
     )
     .ok()?;
     let val: serde_json::Value = serde_json::from_str(&body).ok()?;
-    val.get("result")?
-        .get("songs")?
-        .as_array()?
-        .first()?
-        .get("id")?
-        .as_u64()
+    let songs = val.get("result")?.get("songs")?.as_array()?;
+    let norm_t = title.trim().to_ascii_lowercase();
+    let norm_a = artist.trim().to_ascii_lowercase();
+
+    // Prefer exact title + artist match over blind first result
+    for s in songs {
+        let name = s
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let artist_ok = norm_a.is_empty()
+            || s.get("artists")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter().any(|a| {
+                        a.get("name")
+                            .and_then(|n| n.as_str())
+                            .map(|x| {
+                                let xl = x.trim().to_ascii_lowercase();
+                                xl.contains(&norm_a) || norm_a.contains(&xl)
+                            })
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+        if name == norm_t && artist_ok {
+            if let Some(id) = s.get("id").and_then(|v| v.as_u64()) {
+                return Some(id);
+            }
+        }
+    }
+    songs.first()?.get("id")?.as_u64()
 }
 
 fn fetch_netease_lyrics(song_id: u64) -> Vec<LyricLine> {
-    let url = format!("https://music.163.com/api/song/lyric?id={song_id}&lv=1&tv=1");
-    let Ok(body) = http_get_utf8(&url, &[("Referer", "https://music.163.com/")], 4000) else {
+    // `os=pc&lv=-1&kv=-1&tv=-1&yv=1` is required for newer/VIP tracks (without `os=pc&lv=-1`,
+    // `/api/song/lyric` returns an empty `lrc.lyric` string for many modern songs!).
+    let url = format!(
+        "https://music.163.com/api/song/lyric?os=pc&id={song_id}&lv=-1&kv=-1&tv=-1&yv=1"
+    );
+    let Ok(body) = http_get_utf8(
+        &url,
+        &[
+            ("Referer", "https://music.163.com/"),
+            ("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"),
+        ],
+        4500,
+    ) else {
         return Vec::new();
     };
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) else {
@@ -423,7 +479,72 @@ fn fetch_netease_lyrics(song_id: u64) -> Vec<LyricLine> {
         .and_then(|v| v.get("lyric"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    parse_lrc_with_translation(lrc, tlyric)
+    let parsed = parse_lrc_with_translation(lrc, tlyric);
+    if !parsed.is_empty() {
+        return parsed;
+    }
+    // Fallback to YRC word-by-word lyrics when standard LRC is absent
+    let yrc = val
+        .get("yrc")
+        .and_then(|v| v.get("lyric"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    parse_yrc_with_translation(yrc, tlyric)
+}
+
+/// Parses NetEase YRC word-timed lines: `[start_ms,dur_ms](w_start,w_dur,0)字...`
+pub fn parse_yrc_with_translation(yrc_raw: &str, trans_raw: &str) -> Vec<LyricLine> {
+    let mut base = Vec::new();
+    for raw_line in yrc_raw.lines() {
+        let line = raw_line.trim();
+        if !line.starts_with('[') {
+            continue;
+        }
+        let Some(close) = line.find(']') else {
+            continue;
+        };
+        let header = &line[1..close];
+        let Some((ms_s, _dur_s)) = header.split_once(',') else {
+            continue;
+        };
+        let Ok(ms) = ms_s.trim().parse::<i64>() else {
+            continue;
+        };
+        // Strip `(num,num,num)` word timing tokens to reconstruct clean line text
+        let body = &line[close + 1..];
+        let mut text = String::new();
+        let mut rest = body;
+        while let Some(open_p) = rest.find('(') {
+            text.push_str(&rest[..open_p]);
+            if let Some(close_p) = rest[open_p..].find(')') {
+                rest = &rest[open_p + close_p + 1..];
+            } else {
+                rest = "";
+                break;
+            }
+        }
+        text.push_str(rest);
+        let clean = text.trim().to_string();
+        if !clean.is_empty() {
+            base.push((ms, clean));
+        }
+    }
+    base.sort_by_key(|(ms, _)| *ms);
+    let trans = parse_lrc(trans_raw);
+    base.into_iter()
+        .map(|(ms, text)| {
+            let matched_trans = trans
+                .iter()
+                .min_by_key(|(tms, _)| (tms - ms).abs())
+                .filter(|(tms, _)| (tms - ms).abs() <= 450)
+                .map(|(_, tt)| tt.clone());
+            LyricLine {
+                time_ms: ms,
+                text,
+                translation: matched_trans,
+            }
+        })
+        .collect()
 }
 
 pub fn parse_lrc(raw: &str) -> Vec<(i64, String)> {
@@ -525,5 +646,16 @@ mod tests {
 
         assert_eq!(find_active_lyric(&parsed, 12000).unwrap().text, "Chorus line");
         assert_eq!(find_active_lyric(&parsed, 6000).unwrap().text, "First line");
+    }
+
+    #[test]
+    fn parses_yrc_word_timed_lyrics_fallback() {
+        let yrc = "[3990,2100](3990,500,0)害(4490,600,0)羞(5090,400,0)的(5490,600,0)天\n[7470,1800](7470,450,0)涨红了脸\n";
+        let parsed = parse_yrc_with_translation(yrc, "");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].time_ms, 3990);
+        assert_eq!(parsed[0].text, "害羞的天");
+        assert_eq!(parsed[1].time_ms, 7470);
+        assert_eq!(parsed[1].text, "涨红了脸");
     }
 }
