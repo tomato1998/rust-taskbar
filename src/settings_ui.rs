@@ -1381,7 +1381,7 @@ unsafe fn paint_fluent_chrome(st: &SettingsState, hdc: HDC, rc: &RECT) {
     );
     gp_draw_text(
         g,
-        "v0.3.0 · 任务栏信息条",
+        "v0.3.1 · 任务栏信息条",
         18.0 * s,
         44.0 * s,
         164.0 * s,

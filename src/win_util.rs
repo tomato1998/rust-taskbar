@@ -237,7 +237,7 @@ pub fn enumerate_titled_windows() -> Vec<TopLevelWindowInfo> {
 pub fn find_process_window_title_any(proc_name_exact: &str) -> Option<String> {
     struct Ctx {
         needle: String,
-        candidates: Vec<String>,
+        candidates: Vec<(String, String)>,
     }
 
     unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -253,7 +253,14 @@ pub fn find_process_window_title_any(proc_name_exact: &str) -> Option<String> {
             if pname.eq_ignore_ascii_case(&ctx.needle) {
                 let title = from_wide(&title_buf[..tlen as usize]).trim().to_string();
                 if !title.is_empty() {
-                    ctx.candidates.push(title);
+                    let mut cls_buf = [0u16; 128];
+                    let clen = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+                    let cls = if clen > 0 {
+                        from_wide(&cls_buf[..clen as usize])
+                    } else {
+                        String::new()
+                    };
+                    ctx.candidates.push((cls, title));
                 }
             }
         }
@@ -267,16 +274,56 @@ pub fn find_process_window_title_any(proc_name_exact: &str) -> Option<String> {
     unsafe {
         EnumWindows(Some(enum_cb), &mut ctx as *mut _ as LPARAM);
     }
-    // Prefer "Song - Artist" main player title over generic app title.
-    ctx.candidates
+    pick_best_player_window_title(&ctx.candidates)
+}
+
+fn is_ignored_helper_window(cls: &str, title: &str) -> bool {
+    let cl = cls.to_ascii_lowercase();
+    let tl = title.to_ascii_lowercase();
+    if tl.contains("mediaplayer smtc")
+        || cl.contains("mediaplayer smtc")
+        || tl.starts_with("gdi+ window")
+        || cl.contains("gdi+ hook")
+    {
+        return true;
+    }
+    if matches!(
+        cls,
+        "DesktopLyrics" | "MiniPlayer" | "MSCTFIME UI" | "IME"
+    ) {
+        return true;
+    }
+    matches!(
+        title,
+        "网易云音乐" | "CloudMusic" | "桌面歌词" | "迷你播放器" | "Default IME" | "MSCTFIME UI"
+    )
+}
+
+fn pick_best_player_window_title(candidates: &[(String, String)]) -> Option<String> {
+    let filtered: Vec<&(String, String)> = candidates
         .iter()
-        .find(|t| t.contains(" - "))
-        .or_else(|| {
-            ctx.candidates
-                .iter()
-                .find(|t| !matches!(t.as_str(), "网易云音乐" | "CloudMusic" | "DesktopLyrics"))
-        })
-        .cloned()
+        .filter(|(c, t)| !is_ignored_helper_window(c, t))
+        .collect();
+
+    // 1. Strongly prefer NetEase main player window (`OrpheusBrowserHost`) or tray window (`icon`)
+    for pref_cls in ["OrpheusBrowserHost", "icon"] {
+        if let Some((_, t)) = filtered
+            .iter()
+            .find(|(c, t)| c.eq_ignore_ascii_case(pref_cls) && t.contains(" - "))
+        {
+            return Some(t.clone());
+        }
+    }
+    // 2. Next prefer any non-helper window with "Song - Artist" format
+    if let Some((_, t)) = filtered.iter().find(|(_, t)| t.contains(" - ")) {
+        return Some(t.clone());
+    }
+    // 3. Fallback to OrpheusBrowserHost / first non-helper titled window
+    filtered
+        .iter()
+        .find(|(c, _)| c.eq_ignore_ascii_case("OrpheusBrowserHost"))
+        .or_else(|| filtered.first())
+        .map(|(_, t)| t.clone())
 }
 
 pub fn get_process_name(pid: u32) -> Option<String> {
@@ -454,4 +501,32 @@ pub fn local_now_ymd_hm() -> (i32, u32, u32, u32, u32, u32) {
         st.wMinute as u32,
         st.wDayOfWeek as u32,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ignores_netease_smtc_helper_window_and_picks_real_song_title() {
+        let candidates = vec![
+            (
+                "MediaPlayer SMTC window - {4A11F3AD-553D-47E1-9456-CBCB14C2834D}".to_string(),
+                "MediaPlayer SMTC window - {4A11F3AD-553D-47E1-9456-CBCB14C2834D}".to_string(),
+            ),
+            ("DesktopLyrics".to_string(), "桌面歌词".to_string()),
+            ("OrpheusBrowserHost".to_string(), "潮汐 - 敬思啊".to_string()),
+            ("icon".to_string(), "潮汐 - 敬思啊".to_string()),
+        ];
+        assert_eq!(
+            pick_best_player_window_title(&candidates).as_deref(),
+            Some("潮汐 - 敬思啊")
+        );
+
+        let only_helper = vec![(
+            "MediaPlayer SMTC window - {4A11F3AD-553D-47E1-9456-CBCB14C2834D}".to_string(),
+            "MediaPlayer SMTC window - {4A11F3AD-553D-47E1-9456-CBCB14C2834D}".to_string(),
+        )];
+        assert_eq!(pick_best_player_window_title(&only_helper), None);
+    }
 }
