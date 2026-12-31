@@ -315,6 +315,16 @@ impl DisplayEngine {
     }
 
     pub fn step_item_in_slot(&mut self, slot_idx: usize) {
+        if let Some(top_mod) = self.top_notification_module() {
+            if let Some(n) = self.notifications.get_mut(&top_mod) {
+                if n.event.items.len() > 1 {
+                    n.item_index = (n.item_index + 1) % n.event.items.len();
+                    n.item_elapsed_sec = 0.0;
+                    n.marquee_offset_px = 0.0;
+                    return;
+                }
+            }
+        }
         if let Some(slot) = self.slots.get_mut(slot_idx) {
             let count = self
                 .snapshots
@@ -566,7 +576,7 @@ impl DisplayEngine {
                 return true;
             }
             if let Some(snap) = self.snapshots.get(&slot.current_module) {
-                if snap.has_active_work || snap.unread_count > 0 {
+                if snap.has_active_work || snap.unread_count > 0 || snap.items.len() > 1 {
                     return true;
                 }
             }
@@ -631,7 +641,7 @@ impl DisplayEngine {
             } else {
                 (
                     intr.event.item.spans.clone(),
-                    ScrollStyle::MarqueeIfOverflow,
+                    pb.scroll_style,
                     false,
                     intr.event.item.click_process.clone(),
                 )
@@ -958,6 +968,8 @@ mod tests {
     #[test]
     fn marquee_scrolls_when_overflowing_and_resets() {
         let mut cfg = AppConfig::default();
+        cfg.modules.lyrics.playback.marquee_enabled = true;
+        cfg.modules.lyrics.playback.scroll_style = ScrollStyle::MarqueeIfOverflow;
         cfg.modules.lyrics.playback.marquee_pause_ms = 200;
         cfg.modules.lyrics.playback.marquee_speed_px_s = 50.0;
         cfg.scroll.carousel_enabled = false;

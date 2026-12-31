@@ -47,10 +47,8 @@ pub fn spawn_stock_collector(
                 .unwrap_or_else(|| fetch_quotes_eastmoney(&stk_cfg.symbols));
 
             if !quotes.is_empty() {
-                let items: Vec<DisplayItem> = quotes
-                    .iter()
-                    .map(|q| build_stock_item(q, &stk_cfg.aliases, false))
-                    .collect();
+                let batch_size = stk_cfg.display_batch_size.clamp(1, 6);
+                let items = build_stock_batch_items(&quotes, &stk_cfg.aliases, batch_size, false);
 
                 let snap = ModuleSnapshot {
                     module: ModuleId::Stock,
@@ -64,7 +62,7 @@ pub fn spawn_stock_collector(
                 hub.update_snapshot(snap);
 
                 // 1. Check volatility alerts for watched symbols
-                let mut alert_items: Vec<DisplayItem> = Vec::new();
+                let mut alert_quotes: Vec<StockQuote> = Vec::new();
                 let now = Instant::now();
                 for q in &quotes {
                     let prev = prev_pcts.get(&q.symbol).copied();
@@ -83,12 +81,14 @@ pub fn spawn_stock_collector(
                             .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(90));
                         if cooled {
                             last_alert_time.insert(q.symbol.clone(), now);
-                            alert_items.push(build_stock_item(q, &stk_cfg.aliases, true));
+                            alert_quotes.push(q.clone());
                         }
                     }
                 }
 
-                if !alert_items.is_empty() {
+                if !alert_quotes.is_empty() {
+                    let alert_items =
+                        build_stock_batch_items(&alert_quotes, &stk_cfg.aliases, batch_size, true);
                     let first = alert_items[0].clone();
                     hub.push_interrupt(InterruptEvent {
                         module: ModuleId::Stock,
@@ -179,11 +179,42 @@ fn is_likely_trading_hour() -> bool {
     (9..=16).contains(&hour) || hour >= 21 || hour <= 5
 }
 
-fn build_stock_item(
+/// Groups stock quotes into static pages of at most `batch_size` quotes each, so the bar
+/// swaps cleanly between batches without horizontal scrolling.
+pub fn build_stock_batch_items(
+    quotes: &[StockQuote],
+    aliases: &BTreeMap<String, String>,
+    batch_size: usize,
+    is_alert: bool,
+) -> Vec<DisplayItem> {
+    let per_page = batch_size.clamp(1, 6);
+    quotes
+        .chunks(per_page)
+        .enumerate()
+        .map(|(page_idx, chunk)| {
+            let mut spans = Vec::with_capacity(chunk.len() * 5);
+            for (i, q) in chunk.iter().enumerate() {
+                if i > 0 {
+                    spans.push(TextSpan::secondary("  |  "));
+                }
+                append_stock_spans(&mut spans, q, aliases, is_alert);
+            }
+            DisplayItem {
+                id: format!("batch-{page_idx}"),
+                spans,
+                click_process: None,
+                alert: is_alert,
+            }
+        })
+        .collect()
+}
+
+fn append_stock_spans(
+    spans: &mut Vec<TextSpan>,
     q: &StockQuote,
     aliases: &BTreeMap<String, String>,
     is_alert: bool,
-) -> DisplayItem {
+) {
     let label = aliases
         .get(&q.symbol)
         .filter(|s| !s.trim().is_empty())
@@ -199,20 +230,12 @@ fn build_stock_item(
     };
     let sign = if q.change_pct > 0.0 { "+" } else { "" };
 
-    let mut spans = Vec::with_capacity(4);
     if is_alert {
         spans.push(TextSpan::bold("! ", SpanTone::Warning));
     }
     spans.push(TextSpan::bold(format!("{label} "), SpanTone::StockName));
     spans.push(TextSpan::colored(format!("{:.2} ", q.price), tone));
     spans.push(TextSpan::bold(format!("{sign}{:.2}%", q.change_pct), tone));
-
-    DisplayItem {
-        id: q.symbol.clone(),
-        spans,
-        click_process: None,
-        alert: is_alert,
-    }
 }
 
 fn fetch_quotes_tencent(symbols: &[String]) -> Option<Vec<StockQuote>> {
@@ -380,5 +403,20 @@ mod tests {
         };
         assert!(should_trigger_stock_alert(&q2, Some(0.4), &[], 2.0, 0.5));
         assert!(!should_trigger_stock_alert(&q2, Some(0.9), &[], 2.0, 0.5));
+    }
+
+    #[test]
+    fn batches_quotes_by_max_display_count_without_scrolling() {
+        let quotes = vec![
+            StockQuote { symbol: "sh000001".into(), name: "上证".into(), price: 3500.0, change: 10.0, change_pct: 0.3 },
+            StockQuote { symbol: "sz399001".into(), name: "深证".into(), price: 10000.0, change: -20.0, change_pct: -0.2 },
+            StockQuote { symbol: "hk00700".into(), name: "腾讯".into(), price: 380.0, change: 5.0, change_pct: 1.3 },
+        ];
+        let batches = build_stock_batch_items(&quotes, &BTreeMap::new(), 2, false);
+        assert_eq!(batches.len(), 2);
+        assert!(batches[0].plain_text().contains("上证"));
+        assert!(batches[0].plain_text().contains("深证"));
+        assert!(!batches[0].plain_text().contains("腾讯"));
+        assert!(batches[1].plain_text().contains("腾讯"));
     }
 }

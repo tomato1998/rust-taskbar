@@ -16,8 +16,7 @@ use crate::gdiplus::{
     FONT_STYLE_BOLD, FONT_STYLE_REGULAR, PIXEL_OFFSET_MODE_HIGH_QUALITY,
     SMOOTHING_MODE_HIGH_QUALITY, STRING_ALIGNMENT_CENTER, STRING_ALIGNMENT_NEAR,
     STRING_FORMAT_FLAGS_MEASURE_TRAILING_SPACES, STRING_FORMAT_FLAGS_NO_WRAP,
-    STRING_TRIMMING_ELLIPSIS_CHARACTER, STRING_TRIMMING_NONE, TEXT_RENDERING_HINT_ANTI_ALIAS,
-    UNIT_PIXEL,
+    STRING_TRIMMING_NONE, TEXT_RENDERING_HINT_ANTI_ALIAS, UNIT_PIXEL,
 };
 use crate::model::{ModuleId, SpanTone, TextSpan};
 use crate::win_util::{is_taskbar_light_theme, to_wide};
@@ -55,7 +54,6 @@ impl Drop for CachedFonts {
 pub struct BarRenderer {
     pub surface: LayeredSurface,
     fmt_typo: *mut GpStringFormat,
-    fmt_ellipsis: *mut GpStringFormat,
     fmt_badge: *mut GpStringFormat,
     font_cache: Vec<CachedFonts>,
 }
@@ -66,9 +64,6 @@ impl Drop for BarRenderer {
         unsafe {
             if !self.fmt_typo.is_null() {
                 GdipDeleteStringFormat(self.fmt_typo);
-            }
-            if !self.fmt_ellipsis.is_null() {
-                GdipDeleteStringFormat(self.fmt_ellipsis);
             }
             if !self.fmt_badge.is_null() {
                 GdipDeleteStringFormat(self.fmt_badge);
@@ -82,7 +77,6 @@ impl BarRenderer {
         Self {
             surface: LayeredSurface::new(),
             fmt_typo: ptr::null_mut(),
-            fmt_ellipsis: ptr::null_mut(),
             fmt_badge: ptr::null_mut(),
             font_cache: Vec::new(),
         }
@@ -99,15 +93,6 @@ impl BarRenderer {
                 GdipSetStringFormatAlign(self.fmt_typo, STRING_ALIGNMENT_NEAR);
                 GdipSetStringFormatLineAlign(self.fmt_typo, STRING_ALIGNMENT_CENTER);
                 GdipSetStringFormatTrimming(self.fmt_typo, STRING_TRIMMING_NONE);
-            }
-        }
-        if self.fmt_ellipsis.is_null() {
-            GdipStringFormatGetGenericTypographic(&mut self.fmt_ellipsis);
-            if !self.fmt_ellipsis.is_null() {
-                GdipSetStringFormatFlags(self.fmt_ellipsis, STRING_FORMAT_FLAGS_NO_WRAP);
-                GdipSetStringFormatAlign(self.fmt_ellipsis, STRING_ALIGNMENT_NEAR);
-                GdipSetStringFormatLineAlign(self.fmt_ellipsis, STRING_ALIGNMENT_CENTER);
-                GdipSetStringFormatTrimming(self.fmt_ellipsis, STRING_TRIMMING_ELLIPSIS_CHARACTER);
             }
         }
         if self.fmt_badge.is_null() {
@@ -289,10 +274,9 @@ impl BarRenderer {
                 }
             }
 
-            // Reuse cached GDI+ string formats & fonts across 60fps frames (zero per-frame alloc)
+            // Reuse cached GDI+ string formats & fonts across frames (zero per-frame alloc)
             self.ensure_formats();
             let fmt_typo = self.fmt_typo;
-            let fmt_ellipsis = self.fmt_ellipsis;
             let fmt_badge = self.fmt_badge;
 
             let slot_count = frames.len();
@@ -359,7 +343,6 @@ impl BarRenderer {
                     font_bold,
                     font_badge,
                     fmt_typo,
-                    fmt_ellipsis,
                     fmt_badge,
                 );
 
@@ -408,7 +391,6 @@ unsafe fn draw_slot(
     font_bold: *mut GpFont,
     font_badge: *mut GpFont,
     fmt_typo: *mut GpStringFormat,
-    fmt_ellipsis: *mut GpStringFormat,
     fmt_badge: *mut GpStringFormat,
 ) -> (f32, f32, f32, bool) {
     let mut cursor_x = slot_x;
@@ -521,69 +503,45 @@ unsafe fn draw_slot(
 
     let draw_shadow = transparent_bg && is_dark;
 
-    if !scrolled && frame.scroll_style == ScrollStyle::StaticEllipsis && total_w > viewport_w {
-        let mut combined = String::new();
-        for sp in &frame.spans {
-            combined.push_str(&sp.text);
-        }
-        let col = resolve_span_color(
-            frame.spans.first().map_or(SpanTone::Primary, |s| s.tone),
-            is_dark,
-            cfg,
-            alpha_mul,
-        );
-        draw_text_run(
-            g,
-            &combined,
-            viewport_x,
-            y_shift,
-            viewport_w,
-            bar_h,
-            font_reg,
-            fmt_ellipsis,
-            col,
-            draw_shadow,
-            s,
-        );
-    } else {
-        let start_x = viewport_x - if scrolled { frame.marquee_offset_px } else { 0.0 };
-        draw_span_sequence(
-            g,
-            &frame.spans,
-            &span_widths,
-            start_x,
-            y_shift,
-            bar_h,
-            is_dark,
-            draw_shadow,
-            s,
-            cfg,
-            alpha_mul,
-            font_reg,
-            font_bold,
-            fmt_typo,
-        );
+    // Always render rich colored spans inside the clipped viewport (preserves stock/AI colors
+    // cleanly without flattening when static non-scrolling text overflows).
+    let start_x = viewport_x - if scrolled { frame.marquee_offset_px } else { 0.0 };
+    draw_span_sequence(
+        g,
+        &frame.spans,
+        &span_widths,
+        start_x,
+        y_shift,
+        bar_h,
+        is_dark,
+        draw_shadow,
+        s,
+        cfg,
+        alpha_mul,
+        font_reg,
+        font_bold,
+        fmt_typo,
+    );
 
-        if is_continuous && total_w > 10.0 * s {
-            let loop_x = start_x + total_w + 36.0 * s;
-            if loop_x < viewport_x + viewport_w {
-                draw_span_sequence(
-                    g,
-                    &frame.spans,
-                    &span_widths,
-                    loop_x,
-                    y_shift,
-                    bar_h,
-                    is_dark,
-                    draw_shadow,
-                    s,
-                    cfg,
-                    alpha_mul,
-                    font_reg,
-                    font_bold,
-                    fmt_typo,
-                );
-            }
+    if is_continuous && total_w > 10.0 * s {
+        let loop_x = start_x + total_w + 36.0 * s;
+        if loop_x < viewport_x + viewport_w {
+            draw_span_sequence(
+                g,
+                &frame.spans,
+                &span_widths,
+                loop_x,
+                y_shift,
+                bar_h,
+                is_dark,
+                draw_shadow,
+                s,
+                cfg,
+                alpha_mul,
+                font_reg,
+                font_bold,
+                fmt_typo,
+            );
         }
     }
 

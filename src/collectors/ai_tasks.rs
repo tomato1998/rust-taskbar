@@ -314,13 +314,10 @@ pub fn spawn_ai_collector(
                 last_sig = sig;
                 let badge = if has_running {
                     let running_cnt = merged.iter().filter(|e| e.status.is_busy()).count();
-                    let any_thinking = merged.iter().any(|e| e.status == AiRunState::Thinking);
                     if running_cnt > 1 {
                         format!("AI ({running_cnt})")
-                    } else if any_thinking {
-                        "AI 思考".to_string()
                     } else {
-                        "AI 执行".to_string()
+                        "AI".to_string()
                     }
                 } else {
                     "AI".to_string()
@@ -355,7 +352,7 @@ fn sleep_ms(stop: &AtomicBool, ms: u64) {
 fn format_ai_item(entry: &AiTaskEntry, show_thinking: bool, show_quota: bool) -> DisplayItem {
     let mut spans = Vec::new();
     spans.push(TextSpan::bold(
-        format!("[{}] ", entry.tool_label),
+        entry.tool_label.clone(),
         SpanTone::Custom(entry.tool_color),
     ));
 
@@ -367,37 +364,36 @@ fn format_ai_item(entry: &AiTaskEntry, show_thinking: bool, show_quota: bool) ->
         AiRunState::Idle => SpanTone::Secondary,
     };
 
+    spans.push(TextSpan::secondary(" · "));
     if let Some(pct) = entry.progress {
         spans.push(TextSpan::bold(
-            format!("{} {pct}% ", entry.status.zh_label()),
+            format!("{} {pct}%", entry.status.zh_label()),
             status_tone,
         ));
     } else {
-        spans.push(TextSpan::bold(
-            format!("{} ", entry.status.zh_label()),
-            status_tone,
-        ));
+        spans.push(TextSpan::bold(entry.status.zh_label(), status_tone));
     }
 
-    if !entry.task.is_empty() {
-        spans.push(TextSpan::primary(&entry.task));
-    }
-    let detail = if show_thinking && !entry.thinking.is_empty() {
-        format!("思考: {}", entry.thinking)
-    } else if !entry.step.is_empty() {
-        entry.step.clone()
-    } else {
-        String::new()
-    };
-    if !detail.is_empty() {
-        if !entry.task.is_empty() {
+    // Keep AI bar ultra-concise: only append a strictly truncated detail when opted in.
+    if show_thinking {
+        let raw_detail = if !entry.thinking.is_empty() {
+            entry.thinking.as_str()
+        } else if !entry.step.is_empty() {
+            entry.step.as_str()
+        } else {
+            entry.task.as_str()
+        };
+        if !raw_detail.trim().is_empty() {
             spans.push(TextSpan::secondary(" · "));
+            spans.push(TextSpan::primary(truncate_chars(raw_detail.trim(), 12)));
         }
-        spans.push(TextSpan::secondary(detail));
     }
     if show_quota && !entry.quota.is_empty() {
         spans.push(TextSpan::secondary(" · "));
-        spans.push(TextSpan::bold(&entry.quota, SpanTone::Accent));
+        spans.push(TextSpan::bold(
+            truncate_chars(&entry.quota, 12),
+            SpanTone::Accent,
+        ));
     }
 
     DisplayItem {

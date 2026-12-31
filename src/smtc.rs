@@ -1,8 +1,14 @@
 //! Zero-dependency Windows Runtime (WinRT) SMTC reader via built-in `combase.dll`.
 //! Queries `Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager`
 //! without pulling in the large `windows` crate.
+//!
+//! IMPORTANT: Always closes `IAsyncOperation` via `IAsyncInfo::Close` and caches the
+//! `SessionManager` per thread, and avoids repeatedly calling `TryGetMediaPropertiesAsync`
+//! on NetEase Cloud Music (`cloudmusic.exe`) so background track auto-advance is never
+//! interfered with.
 
 use crate::win_util::to_wide;
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::OnceLock;
@@ -57,6 +63,10 @@ unsafe impl Sync for CombaseApi {}
 
 static COMBASE: OnceLock<Option<CombaseApi>> = OnceLock::new();
 
+thread_local! {
+    static CACHED_MGR: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) };
+}
+
 fn combase() -> Option<&'static CombaseApi> {
     COMBASE
         .get_or_init(|| unsafe {
@@ -101,53 +111,83 @@ pub fn init_thread_winrt() {
     }
 }
 
-pub fn poll_smtc_sessions() -> Vec<SmtcSessionSnapshot> {
+/// Releases the cached per-thread SessionManager (call on thread exit).
+pub fn release_thread_cache() {
+    CACHED_MGR.with(|cell| {
+        let p = cell.replace(ptr::null_mut());
+        if !p.is_null() {
+            unsafe {
+                com_release(p);
+            }
+        }
+    });
+}
+
+unsafe fn get_or_create_manager(api: &CombaseApi) -> *mut c_void {
+    let existing = CACHED_MGR.with(|c| c.get());
+    if !existing.is_null() {
+        return existing;
+    }
+
+    let class_name = "Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager";
+    let hclass = match create_hstring(api, class_name) {
+        Some(h) => h,
+        None => return ptr::null_mut(),
+    };
+
+    let mut factory: *mut c_void = ptr::null_mut();
+    let hr = (api.ro_get_factory)(hclass, &IID_SMTC_MANAGER_STATICS, &mut factory);
+    (api.win_delete_str)(hclass);
+    if hr < 0 || factory.is_null() {
+        return ptr::null_mut();
+    }
+
+    // IGlobalSystemMediaTransportControlsSessionManagerStatics::RequestAsync (slot 6)
+    let mut op: *mut c_void = ptr::null_mut();
+    let req_fn: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult =
+        vtable_fn(factory, 6);
+    let hr_req = req_fn(factory, &mut op);
+    com_release(factory);
+    if hr_req < 0 || op.is_null() {
+        return ptr::null_mut();
+    }
+
+    let mgr = match await_async_operation(op, Duration::from_millis(800)) {
+        Some(m) => m,
+        None => {
+            com_release(op);
+            return ptr::null_mut();
+        }
+    };
+    com_release(op);
+    CACHED_MGR.with(|c| c.set(mgr));
+    mgr
+}
+
+/// Polls active SMTC sessions.
+/// When `fetch_netease_media_props` is `false`, NetEase (`cloudmusic`) sessions ONLY read
+/// broker-cached `app_id`, `GetPlaybackInfo` and `GetTimelineProperties` — sending ZERO
+/// cross-process `TryGetMediaPropertiesAsync` RPC calls into `cloudmusic.exe`.
+pub fn poll_smtc_sessions(fetch_netease_media_props: bool) -> Vec<SmtcSessionSnapshot> {
     let Some(api) = combase() else {
         return Vec::new();
     };
     unsafe {
-        // Ensure WinRT initialized on this thread
         let _ = (api.ro_init)(1);
 
-        let class_name = "Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager";
-        let hclass = match create_hstring(api, class_name) {
-            Some(h) => h,
-            None => return Vec::new(),
-        };
-
-        let mut factory: *mut c_void = ptr::null_mut();
-        let hr = (api.ro_get_factory)(hclass, &IID_SMTC_MANAGER_STATICS, &mut factory);
-        (api.win_delete_str)(hclass);
-        if hr < 0 || factory.is_null() {
+        let mgr = get_or_create_manager(api);
+        if mgr.is_null() {
             return Vec::new();
         }
-
-        // IGlobalSystemMediaTransportControlsSessionManagerStatics::RequestAsync (slot 6)
-        let mut op: *mut c_void = ptr::null_mut();
-        let req_fn: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult =
-            vtable_fn(factory, 6);
-        let hr_req = req_fn(factory, &mut op);
-        com_release(factory);
-        if hr_req < 0 || op.is_null() {
-            return Vec::new();
-        }
-
-        let mgr = match await_async_operation(op, Duration::from_millis(800)) {
-            Some(m) => m,
-            None => {
-                com_release(op);
-                return Vec::new();
-            }
-        };
-        com_release(op);
 
         // IGlobalSystemMediaTransportControlsSessionManager::GetSessions (slot 7)
         let mut sessions_vec: *mut c_void = ptr::null_mut();
         let get_sessions_fn: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult =
             vtable_fn(mgr, 7);
         let hr_sess = get_sessions_fn(mgr, &mut sessions_vec);
-        com_release(mgr);
         if hr_sess < 0 || sessions_vec.is_null() {
+            // Broker might have restarted; invalidate cached manager for next poll
+            release_thread_cache();
             return Vec::new();
         }
 
@@ -167,7 +207,7 @@ pub fn poll_smtc_sessions() -> Vec<SmtcSessionSnapshot> {
         for i in 0..count.min(16) {
             let mut sess: *mut c_void = ptr::null_mut();
             if get_at_fn(sessions_vec, i, &mut sess) >= 0 && !sess.is_null() {
-                if let Some(snap) = read_session(api, sess) {
+                if let Some(snap) = read_session(api, sess, fetch_netease_media_props) {
                     out.push(snap);
                 }
                 com_release(sess);
@@ -179,8 +219,12 @@ pub fn poll_smtc_sessions() -> Vec<SmtcSessionSnapshot> {
     }
 }
 
-unsafe fn read_session(api: &CombaseApi, sess: *mut c_void) -> Option<SmtcSessionSnapshot> {
-    // [6] get_SourceAppUserModelId
+unsafe fn read_session(
+    api: &CombaseApi,
+    sess: *mut c_void,
+    fetch_netease_media_props: bool,
+) -> Option<SmtcSessionSnapshot> {
+    // [6] get_SourceAppUserModelId (broker-cached)
     let mut app_hstr: Hstring = ptr::null_mut();
     let get_app_fn: unsafe extern "system" fn(*mut c_void, *mut Hstring) -> Hresult =
         vtable_fn(sess, 6);
@@ -194,7 +238,7 @@ unsafe fn read_session(api: &CombaseApi, sess: *mut c_void) -> Option<SmtcSessio
         String::new()
     };
 
-    // [9] GetPlaybackInfo -> [7] get_PlaybackStatus (4 = Playing)
+    // [9] GetPlaybackInfo -> [7] get_PlaybackStatus (4 = Playing, broker-cached)
     let mut is_playing = false;
     let mut pb_info: *mut c_void = ptr::null_mut();
     let get_pb_fn: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult =
@@ -209,7 +253,7 @@ unsafe fn read_session(api: &CombaseApi, sess: *mut c_void) -> Option<SmtcSessio
         com_release(pb_info);
     }
 
-    // [8] GetTimelineProperties -> [10] get_Position (i64, 100ns units)
+    // [8] GetTimelineProperties -> [10] get_Position (i64, 100ns units, broker-cached)
     let mut pos_ms = 0i64;
     let mut tl: *mut c_void = ptr::null_mut();
     let get_tl_fn: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult =
@@ -224,18 +268,45 @@ unsafe fn read_session(api: &CombaseApi, sess: *mut c_void) -> Option<SmtcSessio
         com_release(tl);
     }
 
+    let low_app = app_id.to_ascii_lowercase();
+    let is_netease = low_app.contains("cloudmusic") || low_app.contains("netease");
+
+    // Skip cross-process TryGetMediaPropertiesAsync for NetEase when passive title is available,
+    // or for paused non-NetEase sessions!
+    if (is_netease && !fetch_netease_media_props) || (!is_netease && !is_playing) {
+        return Some(SmtcSessionSnapshot {
+            app_id,
+            title: String::new(),
+            artist: String::new(),
+            is_playing,
+            position_ms: pos_ms,
+        });
+    }
+
     // [7] TryGetMediaPropertiesAsync -> [6] get_Title, [9] get_Artist
     let mut mp_op: *mut c_void = ptr::null_mut();
     let get_mp_fn: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult =
         vtable_fn(sess, 7);
     if get_mp_fn(sess, &mut mp_op) < 0 || mp_op.is_null() {
-        return None;
+        return Some(SmtcSessionSnapshot {
+            app_id,
+            title: String::new(),
+            artist: String::new(),
+            is_playing,
+            position_ms: pos_ms,
+        });
     }
     let mp = match await_async_operation(mp_op, Duration::from_millis(600)) {
         Some(m) => m,
         None => {
             com_release(mp_op);
-            return None;
+            return Some(SmtcSessionSnapshot {
+                app_id,
+                title: String::new(),
+                artist: String::new(),
+                is_playing,
+                position_ms: pos_ms,
+            });
         }
     };
     com_release(mp_op);
@@ -278,7 +349,12 @@ unsafe fn read_session(api: &CombaseApi, sess: *mut c_void) -> Option<SmtcSessio
 }
 
 unsafe fn await_async_operation(op: *mut c_void, timeout: Duration) -> Option<*mut c_void> {
-    // QueryInterface for IAsyncInfo to poll status (slot 7: get_Status)
+    // QueryInterface for IAsyncInfo:
+    //   slot 6: get_Id
+    //   slot 7: get_Status
+    //   slot 8: get_ErrorCode
+    //   slot 9: Cancel
+    //   slot 10: Close
     let mut async_info: *mut c_void = ptr::null_mut();
     let qi_fn: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> Hresult =
         vtable_fn(op, 0);
@@ -288,6 +364,9 @@ unsafe fn await_async_operation(op: *mut c_void, timeout: Duration) -> Option<*m
 
     let get_status_fn: unsafe extern "system" fn(*mut c_void, *mut i32) -> Hresult =
         vtable_fn(async_info, 7);
+    let cancel_fn: unsafe extern "system" fn(*mut c_void) -> Hresult = vtable_fn(async_info, 9);
+    let close_fn: unsafe extern "system" fn(*mut c_void) -> Hresult = vtable_fn(async_info, 10);
+
     let start = Instant::now();
     let mut completed = false;
     while start.elapsed() < timeout {
@@ -306,21 +385,26 @@ unsafe fn await_async_operation(op: *mut c_void, timeout: Duration) -> Option<*m
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    com_release(async_info);
 
-    if !completed {
-        return None;
-    }
-
-    // IAsyncOperation<T>::GetResults (slot 8)
-    let mut result: *mut c_void = ptr::null_mut();
-    let get_res_fn: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult =
-        vtable_fn(op, 8);
-    if get_res_fn(op, &mut result) >= 0 && !result.is_null() {
-        Some(result)
+    let out = if completed {
+        // IAsyncOperation<T>::GetResults (slot 8)
+        let mut result: *mut c_void = ptr::null_mut();
+        let get_res_fn: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult =
+            vtable_fn(op, 8);
+        if get_res_fn(op, &mut result) >= 0 && !result.is_null() {
+            Some(result)
+        } else {
+            None
+        }
     } else {
+        let _ = cancel_fn(async_info);
         None
-    }
+    };
+
+    // Always Close() the IAsyncInfo so cross-process WinRT proxies are released promptly!
+    let _ = close_fn(async_info);
+    com_release(async_info);
+    out
 }
 
 unsafe fn create_hstring(api: &CombaseApi, s: &str) -> Option<Hstring> {
@@ -368,10 +452,10 @@ mod tests {
 
     #[test]
     fn combase_smtc_poll_does_not_crash() {
-        let sessions = poll_smtc_sessions();
-        // May be empty on headless CI; on desktop with media running, returns valid sessions.
+        let sessions = poll_smtc_sessions(false);
         for s in sessions {
             assert!(s.position_ms >= 0);
         }
+        release_thread_cache();
     }
 }

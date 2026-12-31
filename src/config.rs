@@ -42,11 +42,11 @@ pub enum TransitionStyle {
 #[serde(rename_all = "snake_case")]
 pub enum ScrollStyle {
     /// Scroll horizontally only when rendered text is wider than the viewport.
-    #[default]
     MarqueeIfOverflow,
     /// Concatenate all module items into a continuous horizontal ticker tape.
     ContinuousTicker,
-    /// Never scroll horizontally; truncate with ellipsis.
+    /// Never scroll horizontally; show directly and clip cleanly if overflowing.
+    #[default]
     StaticEllipsis,
 }
 
@@ -215,8 +215,8 @@ impl Default for ModulePlaybackConfig {
             notify_secs: 10,
             include_in_carousel: true,
             dwell_secs: 10,
-            scroll_style: ScrollStyle::MarqueeIfOverflow,
-            marquee_enabled: true,
+            scroll_style: ScrollStyle::StaticEllipsis,
+            marquee_enabled: false,
             marquee_speed_px_s: 38.0,
             marquee_pause_ms: 1000,
             item_cycle_secs: 5,
@@ -269,6 +269,8 @@ pub struct StockModuleConfig {
     pub aliases: BTreeMap<String, String>,
     pub color_scheme: StockColorScheme,
     pub refresh_secs: u32,
+    /// Maximum number of stocks shown side-by-side per static batch before swapping to the next batch.
+    pub display_batch_size: usize,
     /// Periodic ticker broadcast interval in seconds (default 180s = 3 minutes; 0 = alert-only).
     pub periodic_interval_secs: u32,
     /// Trigger volatility alert when |daily change_pct| >= threshold (e.g. 2.0%). 0 = disabled.
@@ -305,10 +307,11 @@ impl Default for StockModuleConfig {
                 display_mode: ModuleDisplayMode::EventOnly,
                 notify_secs: 15,
                 dwell_secs: 12,
-                scroll_style: ScrollStyle::ContinuousTicker,
+                scroll_style: ScrollStyle::StaticEllipsis,
+                marquee_enabled: false,
                 marquee_speed_px_s: 44.0,
                 marquee_pause_ms: 600,
-                item_cycle_secs: 4,
+                item_cycle_secs: 5,
                 skip_when_empty: true,
                 interrupt_on_event: true,
                 interrupt_secs: 15,
@@ -323,6 +326,7 @@ impl Default for StockModuleConfig {
             aliases,
             color_scheme: StockColorScheme::Cn,
             refresh_secs: 10,
+            display_batch_size: 2,
             periodic_interval_secs: 180,
             alert_abs_pct: 2.0,
             alert_delta_pct: 0.5,
@@ -373,8 +377,8 @@ impl Default for AiTasksModuleConfig {
             watch_qoder: true,
             watch_deepseek_harness: true,
             show_idle_tools: false,
-            show_thinking: true,
-            show_quota: true,
+            show_thinking: false,
+            show_quota: false,
             active_window_secs: 15,
         }
     }
@@ -491,7 +495,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            config_version: 3,
+            config_version: 4,
             bar: BarConfig::default(),
             appearance: AppearanceConfig::default(),
             scroll: ScrollConfig::default(),
@@ -537,6 +541,7 @@ impl AppConfig {
         self.appearance.corner_radius = self.appearance.corner_radius.clamp(0.0, 20.0);
         self.scroll.transition_ms = self.scroll.transition_ms.clamp(0, 800);
         self.modules.stock.refresh_secs = self.modules.stock.refresh_secs.clamp(3, 300);
+        self.modules.stock.display_batch_size = self.modules.stock.display_batch_size.clamp(1, 6);
         self.modules.stock.periodic_interval_secs =
             self.modules.stock.periodic_interval_secs.min(86400);
         self.modules.stock.alert_abs_pct = self.modules.stock.alert_abs_pct.clamp(0.0, 50.0);
@@ -584,7 +589,18 @@ impl AppConfig {
                     if cfg.modules.ai_tasks.active_window_secs >= 60 {
                         cfg.modules.ai_tasks.active_window_secs = 15;
                     }
-                    cfg.config_version = 3;
+                    migrated = true;
+                }
+                if cfg.config_version < 4 {
+                    for m in ModuleId::ALL {
+                        let p = cfg.playback_mut(m);
+                        p.marquee_enabled = false;
+                        p.scroll_style = ScrollStyle::StaticEllipsis;
+                    }
+                    cfg.modules.stock.display_batch_size = 2;
+                    cfg.modules.ai_tasks.show_thinking = false;
+                    cfg.modules.ai_tasks.show_quota = false;
+                    cfg.config_version = 4;
                     migrated = true;
                 }
                 cfg.sanitize();

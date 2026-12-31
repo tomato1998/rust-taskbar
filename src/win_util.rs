@@ -230,6 +230,55 @@ pub fn enumerate_titled_windows() -> Vec<TopLevelWindowInfo> {
     out
 }
 
+/// Passively reads top-level window titles for a specific process (INCLUDING hidden /
+/// minimized-to-tray windows). On Windows, `GetWindowTextW` on another process reads the
+/// kernel window-text buffer directly without sending `WM_GETTEXT`, so it never blocks or
+/// interferes with the target app's UI/audio thread.
+pub fn find_process_window_title_any(proc_name_exact: &str) -> Option<String> {
+    struct Ctx {
+        needle: String,
+        candidates: Vec<String>,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let mut title_buf = [0u16; 512];
+        let tlen = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+        if tlen <= 0 {
+            return 1;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        let ctx = &mut *(lparam as *mut Ctx);
+        if let Some(pname) = get_process_name(pid) {
+            if pname.eq_ignore_ascii_case(&ctx.needle) {
+                let title = from_wide(&title_buf[..tlen as usize]).trim().to_string();
+                if !title.is_empty() {
+                    ctx.candidates.push(title);
+                }
+            }
+        }
+        1
+    }
+
+    let mut ctx = Ctx {
+        needle: proc_name_exact.to_string(),
+        candidates: Vec::new(),
+    };
+    unsafe {
+        EnumWindows(Some(enum_cb), &mut ctx as *mut _ as LPARAM);
+    }
+    // Prefer "Song - Artist" main player title over generic app title.
+    ctx.candidates
+        .iter()
+        .find(|t| t.contains(" - "))
+        .or_else(|| {
+            ctx.candidates
+                .iter()
+                .find(|t| !matches!(t.as_str(), "网易云音乐" | "CloudMusic" | "DesktopLyrics"))
+        })
+        .cloned()
+}
+
 pub fn get_process_name(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;

@@ -153,6 +153,8 @@ const ID_T3_STK_NAME_COLOR: usize = 463;
 const ID_T3_STK_PRESET_LIGHT: usize = 464;
 const ID_T3_STK_PRESET_DARK: usize = 465;
 const ID_T3_APPLY: usize = 466;
+const ID_T3_STK_BATCH_SIZE: usize = 467;
+const ID_T3_STK_BATCH_SECS: usize = 468;
 
 // Tab 4 controls (AI Monitor - dedicated)
 const ID_T4_AI_AGY: usize = 500;
@@ -729,11 +731,14 @@ unsafe fn build_tab3_stock(st: &mut SettingsState, hinst: HINSTANCE) {
     c.push(create_edit(st.hwnd, hinst, ID_T3_STK_REFRESH, &stk.refresh_secs.to_string(), x + 420, 190, 56, 24, st.font_ui));
 
     c.push(create_label(st.hwnd, hinst, "涨跌习惯:", x, 232, 68, 22, st.font_ui));
-    let cb_sc = create_combo(st.hwnd, hinst, ID_T3_STK_SCHEME, x + 72, 228, 185, 100, st.font_ui);
+    let cb_sc = create_combo(st.hwnd, hinst, ID_T3_STK_SCHEME, x + 72, 228, 175, 100, st.font_ui);
     combo_add_items(cb_sc, &["红涨绿跌 (A股/港股)", "绿涨红跌 (美股)"]);
     combo_set_sel(cb_sc, match stk.color_scheme { StockColorScheme::Cn => 0, StockColorScheme::Us => 1 });
     c.push(cb_sc);
-    c.push(create_label(st.hwnd, hinst, "代码格式：sh000001,sz000858,hk00700,usNVDA", x + 270, 232, 310, 22, st.font_ui));
+    c.push(create_label(st.hwnd, hinst, "每次最多展示(只):", x + 260, 232, 114, 22, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T3_STK_BATCH_SIZE, &stk.display_batch_size.to_string(), x + 378, 228, 44, 24, st.font_ui));
+    c.push(create_label(st.hwnd, hinst, "每批切换(秒):", x + 436, 232, 88, 22, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T3_STK_BATCH_SECS, &stk.playback.item_cycle_secs.to_string(), x + 528, 228, 48, 24, st.font_ui));
 
     // Card 2: Stock independent font & custom colors
     c.push(create_label(st.hwnd, hinst, "股票字体(空=全局):", x, 338, 120, 22, st.font_ui));
@@ -772,7 +777,7 @@ unsafe fn build_tab4_ai(st: &mut SettingsState, hinst: HINSTANCE) {
     c.push(create_checkbox(st.hwnd, hinst, ID_T4_AI_QODER, "Qoder CN IDE (ChatEditing)", x, 144, 240, 22, ai.watch_qoder, st.font_ui));
     c.push(create_checkbox(st.hwnd, hinst, ID_T4_AI_DSH, "DeepSeek Harness (任务与操作)", x + 265, 144, 260, 22, ai.watch_deepseek_harness, st.font_ui));
 
-    c.push(create_checkbox(st.hwnd, hinst, ID_T4_AI_THINKING, "展示思考过程 / 执行步骤", x, 178, 210, 22, ai.show_thinking, st.font_ui));
+    c.push(create_checkbox(st.hwnd, hinst, ID_T4_AI_THINKING, "附带简短任务摘要(截断)", x, 178, 210, 22, ai.show_thinking, st.font_ui));
     c.push(create_checkbox(st.hwnd, hinst, ID_T4_AI_QUOTA, "展示额度 / 模型信息", x + 215, 178, 175, 22, ai.show_quota, st.font_ui));
     c.push(create_checkbox(st.hwnd, hinst, ID_T4_AI_IDLE, "空闲时也显示", x + 400, 178, 130, 22, ai.show_idle_tools, st.font_ui));
 
@@ -1231,7 +1236,7 @@ unsafe fn paint_fluent_chrome(st: &SettingsState, hdc: HDC, rc: &RECT) {
     );
     gp_draw_text(
         g,
-        "v0.2.1 · 任务栏信息条",
+        "v0.2.2 · 任务栏信息条",
         18.0 * s,
         44.0 * s,
         164.0 * s,
@@ -1914,6 +1919,10 @@ unsafe fn handle_command(st: &mut SettingsState, id: usize, code: u16) {
             st.cfg.modules.stock.alert_abs_pct = get_edit_f64(st, 3, ID_T3_STK_ABS_PCT, 2.0);
             st.cfg.modules.stock.alert_delta_pct = get_edit_f64(st, 3, ID_T3_STK_DELTA_PCT, 0.5);
             st.cfg.modules.stock.refresh_secs = get_edit_u32(st, 3, ID_T3_STK_REFRESH, 10);
+            st.cfg.modules.stock.display_batch_size =
+                get_edit_u32(st, 3, ID_T3_STK_BATCH_SIZE, 2) as usize;
+            st.cfg.modules.stock.playback.item_cycle_secs =
+                get_edit_u32(st, 3, ID_T3_STK_BATCH_SECS, 5);
             st.cfg.modules.stock.font_family =
                 get_edit_string(st, 3, ID_T3_STK_FONT_FAM).trim().to_string();
             st.cfg.modules.stock.font_size = get_edit_f32(st, 3, ID_T3_STK_FONT_SIZE, 0.0);

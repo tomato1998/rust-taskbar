@@ -2,7 +2,7 @@ use crate::config::{AppConfig, ModuleDisplayMode};
 use crate::http_client::{http_get_utf8, url_encode};
 use crate::model::{DisplayItem, InterruptEvent, ModuleId, ModuleSnapshot, StateHub, TextSpan};
 use crate::smtc;
-use crate::win_util::{enumerate_titled_windows, get_tick_ms};
+use crate::win_util::{find_process_window_title_any, get_tick_ms};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -76,8 +76,8 @@ pub fn spawn_lyrics_collector(
                 continue;
             }
 
-            // Poll SMTC / NetEase window every ~800ms
-            if last_smtc_poll.elapsed() >= Duration::from_millis(800) {
+            // Poll SMTC / NetEase state gently every ~1500ms (zero interference with background playback)
+            if last_smtc_poll.elapsed() >= Duration::from_millis(1500) {
                 last_smtc_poll = Instant::now();
                 cached_media = poll_media_state(prefer_netease_only);
             }
@@ -195,67 +195,59 @@ pub fn spawn_lyrics_collector(
                 std::thread::sleep(Duration::from_millis(900));
             }
         }
+        smtc::release_thread_cache();
     })
 }
 
 fn poll_media_state(prefer_netease_only: bool) -> Option<MediaState> {
-    if let Some(smtc) = poll_smtc_session(prefer_netease_only) {
-        return Some(smtc);
-    }
-    // Fallback: inspect NetEase Cloud Music main window title ("Song - Artist")
-    for win in enumerate_titled_windows() {
-        if win.process_name.eq_ignore_ascii_case("cloudmusic") {
-            let t = win.title.trim();
-            if !t.is_empty() && t != "网易云音乐" && t != "CloudMusic" {
-                let (title, artist) = split_song_artist(t);
-                return Some(MediaState {
-                    title,
-                    artist,
-                    is_playing: true,
-                    position_ms: 0,
-                    sampled_at: Instant::now(),
-                    is_netease: true,
-                });
-            }
-        }
-    }
-    None
-}
+    // 1. Passively read NetEase Cloud Music window title (works even when minimized/hidden to tray,
+    //    and sends ZERO cross-process RPC/messages into cloudmusic.exe!).
+    let passive_netease_title = find_process_window_title_any("cloudmusic");
+    let has_passive_netease = passive_netease_title.is_some();
 
-fn poll_smtc_session(prefer_netease_only: bool) -> Option<MediaState> {
-    let sessions = smtc::poll_smtc_sessions();
-    if sessions.is_empty() {
-        return None;
-    }
+    // 2. Query OS SMTC broker: when NetEase window title is already available, NEVER call
+    //    TryGetMediaPropertiesAsync on cloudmusic.exe (only read OS-broker playback status).
+    let sessions = smtc::poll_smtc_sessions(!has_passive_netease);
 
-    let mut chosen: Option<smtc::SmtcSessionSnapshot> = None;
-    let mut chosen_is_netease = false;
+    let mut other_playing: Option<smtc::SmtcSessionSnapshot> = None;
     for s in sessions {
         let low = s.app_id.to_ascii_lowercase();
         let is_netease = low.contains("cloudmusic") || low.contains("netease");
         if is_netease {
-            chosen = Some(s);
-            chosen_is_netease = true;
-            break;
+            let (title, artist) = if let Some(ref raw) = passive_netease_title {
+                split_song_artist(raw)
+            } else {
+                (s.title.clone(), s.artist.clone())
+            };
+            if title.is_empty() {
+                return None;
+            }
+            return Some(MediaState {
+                title,
+                artist,
+                is_playing: s.is_playing,
+                position_ms: s.position_ms,
+                sampled_at: Instant::now(),
+                is_netease: true,
+            });
         }
-        if !prefer_netease_only && s.is_playing && chosen.is_none() {
-            chosen = Some(s);
+        if !prefer_netease_only && s.is_playing && !s.title.is_empty() && other_playing.is_none() {
+            other_playing = Some(s);
         }
     }
 
-    let s = chosen?;
-    if s.title.is_empty() {
-        return None;
+    if let Some(s) = other_playing {
+        return Some(MediaState {
+            title: s.title,
+            artist: s.artist,
+            is_playing: s.is_playing,
+            position_ms: s.position_ms,
+            sampled_at: Instant::now(),
+            is_netease: false,
+        });
     }
 
-    Some(MediaState {
-        title: s.title,
-        artist: s.artist,
-        is_playing: s.is_playing,
-        position_ms: s.position_ms,
-        sampled_at: Instant::now(),
-        is_netease: chosen_is_netease,
-    })
+    None
 }
 
 fn split_song_artist(title: &str) -> (String, String) {
