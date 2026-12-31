@@ -23,15 +23,137 @@ use crate::model::{ModuleId, SpanTone, TextSpan};
 use crate::win_util::{is_taskbar_light_theme, to_wide};
 use std::ptr;
 
+struct CachedFonts {
+    family: String,
+    font_px_q: i32,
+    badge_px_q: i32,
+    fam: *mut GpFontFamily,
+    reg: *mut GpFont,
+    bold: *mut GpFont,
+    badge: *mut GpFont,
+}
+
+impl Drop for CachedFonts {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.reg.is_null() {
+                GdipDeleteFont(self.reg);
+            }
+            if !self.bold.is_null() {
+                GdipDeleteFont(self.bold);
+            }
+            if !self.badge.is_null() {
+                GdipDeleteFont(self.badge);
+            }
+            if !self.fam.is_null() {
+                GdipDeleteFontFamily(self.fam);
+            }
+        }
+    }
+}
+
 pub struct BarRenderer {
     pub surface: LayeredSurface,
+    fmt_typo: *mut GpStringFormat,
+    fmt_ellipsis: *mut GpStringFormat,
+    fmt_badge: *mut GpStringFormat,
+    font_cache: Vec<CachedFonts>,
+}
+
+impl Drop for BarRenderer {
+    fn drop(&mut self) {
+        self.font_cache.clear();
+        unsafe {
+            if !self.fmt_typo.is_null() {
+                GdipDeleteStringFormat(self.fmt_typo);
+            }
+            if !self.fmt_ellipsis.is_null() {
+                GdipDeleteStringFormat(self.fmt_ellipsis);
+            }
+            if !self.fmt_badge.is_null() {
+                GdipDeleteStringFormat(self.fmt_badge);
+            }
+        }
+    }
 }
 
 impl BarRenderer {
     pub fn new() -> Self {
         Self {
             surface: LayeredSurface::new(),
+            fmt_typo: ptr::null_mut(),
+            fmt_ellipsis: ptr::null_mut(),
+            fmt_badge: ptr::null_mut(),
+            font_cache: Vec::new(),
         }
+    }
+
+    unsafe fn ensure_formats(&mut self) {
+        if self.fmt_typo.is_null() {
+            GdipStringFormatGetGenericTypographic(&mut self.fmt_typo);
+            if !self.fmt_typo.is_null() {
+                GdipSetStringFormatFlags(
+                    self.fmt_typo,
+                    STRING_FORMAT_FLAGS_NO_WRAP | STRING_FORMAT_FLAGS_MEASURE_TRAILING_SPACES,
+                );
+                GdipSetStringFormatAlign(self.fmt_typo, STRING_ALIGNMENT_NEAR);
+                GdipSetStringFormatLineAlign(self.fmt_typo, STRING_ALIGNMENT_CENTER);
+                GdipSetStringFormatTrimming(self.fmt_typo, STRING_TRIMMING_NONE);
+            }
+        }
+        if self.fmt_ellipsis.is_null() {
+            GdipStringFormatGetGenericTypographic(&mut self.fmt_ellipsis);
+            if !self.fmt_ellipsis.is_null() {
+                GdipSetStringFormatFlags(self.fmt_ellipsis, STRING_FORMAT_FLAGS_NO_WRAP);
+                GdipSetStringFormatAlign(self.fmt_ellipsis, STRING_ALIGNMENT_NEAR);
+                GdipSetStringFormatLineAlign(self.fmt_ellipsis, STRING_ALIGNMENT_CENTER);
+                GdipSetStringFormatTrimming(self.fmt_ellipsis, STRING_TRIMMING_ELLIPSIS_CHARACTER);
+            }
+        }
+        if self.fmt_badge.is_null() {
+            GdipCreateStringFormat(STRING_FORMAT_FLAGS_NO_WRAP, 0, &mut self.fmt_badge);
+            if !self.fmt_badge.is_null() {
+                GdipSetStringFormatAlign(self.fmt_badge, STRING_ALIGNMENT_CENTER);
+                GdipSetStringFormatLineAlign(self.fmt_badge, STRING_ALIGNMENT_CENTER);
+            }
+        }
+    }
+
+    unsafe fn get_or_create_fonts(
+        &mut self,
+        family: &str,
+        font_px: f32,
+        badge_px: f32,
+    ) -> (*mut GpFont, *mut GpFont, *mut GpFont) {
+        let fq = (font_px * 10.0).round() as i32;
+        let bq = (badge_px * 10.0).round() as i32;
+        if let Some(entry) = self
+            .font_cache
+            .iter()
+            .find(|e| e.family == family && e.font_px_q == fq && e.badge_px_q == bq)
+        {
+            return (entry.reg, entry.bold, entry.badge);
+        }
+        if self.font_cache.len() >= 6 {
+            self.font_cache.remove(0);
+        }
+        let fam = create_font_family(family);
+        let mut reg: *mut GpFont = ptr::null_mut();
+        let mut bold: *mut GpFont = ptr::null_mut();
+        let mut badge: *mut GpFont = ptr::null_mut();
+        GdipCreateFont(fam, font_px, FONT_STYLE_REGULAR, UNIT_PIXEL, &mut reg);
+        GdipCreateFont(fam, font_px, FONT_STYLE_BOLD, UNIT_PIXEL, &mut bold);
+        GdipCreateFont(fam, badge_px, FONT_STYLE_BOLD, UNIT_PIXEL, &mut badge);
+        self.font_cache.push(CachedFonts {
+            family: family.to_string(),
+            font_px_q: fq,
+            badge_px_q: bq,
+            fam,
+            reg,
+            bold,
+            badge,
+        });
+        (reg, bold, badge)
     }
 
     /// Renders active slots onto the layered surface. Returns `true` if any visible frame was drawn
@@ -167,34 +289,11 @@ impl BarRenderer {
                 }
             }
 
-            // Prepare string formats
-            let mut fmt_typo: *mut GpStringFormat = ptr::null_mut();
-            GdipStringFormatGetGenericTypographic(&mut fmt_typo);
-            if !fmt_typo.is_null() {
-                GdipSetStringFormatFlags(
-                    fmt_typo,
-                    STRING_FORMAT_FLAGS_NO_WRAP | STRING_FORMAT_FLAGS_MEASURE_TRAILING_SPACES,
-                );
-                GdipSetStringFormatAlign(fmt_typo, STRING_ALIGNMENT_NEAR);
-                GdipSetStringFormatLineAlign(fmt_typo, STRING_ALIGNMENT_CENTER);
-                GdipSetStringFormatTrimming(fmt_typo, STRING_TRIMMING_NONE);
-            }
-
-            let mut fmt_ellipsis: *mut GpStringFormat = ptr::null_mut();
-            GdipStringFormatGetGenericTypographic(&mut fmt_ellipsis);
-            if !fmt_ellipsis.is_null() {
-                GdipSetStringFormatFlags(fmt_ellipsis, STRING_FORMAT_FLAGS_NO_WRAP);
-                GdipSetStringFormatAlign(fmt_ellipsis, STRING_ALIGNMENT_NEAR);
-                GdipSetStringFormatLineAlign(fmt_ellipsis, STRING_ALIGNMENT_CENTER);
-                GdipSetStringFormatTrimming(fmt_ellipsis, STRING_TRIMMING_ELLIPSIS_CHARACTER);
-            }
-
-            let mut fmt_badge: *mut GpStringFormat = ptr::null_mut();
-            GdipCreateStringFormat(STRING_FORMAT_FLAGS_NO_WRAP, 0, &mut fmt_badge);
-            if !fmt_badge.is_null() {
-                GdipSetStringFormatAlign(fmt_badge, STRING_ALIGNMENT_CENTER);
-                GdipSetStringFormatLineAlign(fmt_badge, STRING_ALIGNMENT_CENTER);
-            }
+            // Reuse cached GDI+ string formats & fonts across 60fps frames (zero per-frame alloc)
+            self.ensure_formats();
+            let fmt_typo = self.fmt_typo;
+            let fmt_ellipsis = self.fmt_ellipsis;
+            let fmt_badge = self.fmt_badge;
 
             let slot_count = frames.len();
             let pad_x = 6.0 * s;
@@ -224,7 +323,6 @@ impl BarRenderer {
                     }
                 }
 
-                // Per-module font selection (Stock supports independent font family & size!)
                 let (fam_name, base_pt) = if frame.module == ModuleId::Stock {
                     let ff = if cfg.modules.stock.font_family.trim().is_empty() {
                         cfg.appearance.font_family.as_str()
@@ -241,16 +339,10 @@ impl BarRenderer {
                     (cfg.appearance.font_family.as_str(), cfg.appearance.font_size)
                 };
 
-                let font_fam = create_font_family(fam_name);
                 let font_px = base_pt * s;
                 let badge_px = (cfg.appearance.font_size - 2.0).max(9.5) * s;
-
-                let mut font_reg: *mut GpFont = ptr::null_mut();
-                let mut font_bold: *mut GpFont = ptr::null_mut();
-                let mut font_badge: *mut GpFont = ptr::null_mut();
-                GdipCreateFont(font_fam, font_px, FONT_STYLE_REGULAR, UNIT_PIXEL, &mut font_reg);
-                GdipCreateFont(font_fam, font_px, FONT_STYLE_BOLD, UNIT_PIXEL, &mut font_bold);
-                GdipCreateFont(font_fam, badge_px, FONT_STYLE_BOLD, UNIT_PIXEL, &mut font_badge);
+                let (font_reg, font_bold, font_badge) =
+                    self.get_or_create_fonts(fam_name, font_px, badge_px);
 
                 let (content_w, viewport_x, viewport_w, scrolled) = draw_slot(
                     g,
@@ -271,19 +363,6 @@ impl BarRenderer {
                     fmt_badge,
                 );
 
-                if !font_reg.is_null() {
-                    GdipDeleteFont(font_reg);
-                }
-                if !font_bold.is_null() {
-                    GdipDeleteFont(font_bold);
-                }
-                if !font_badge.is_null() {
-                    GdipDeleteFont(font_badge);
-                }
-                if !font_fam.is_null() {
-                    GdipDeleteFontFamily(font_fam);
-                }
-
                 let sig = hash_spans(&frame.spans);
                 measured_updates.push((idx, content_w, viewport_w, sig, frame.is_interrupt));
 
@@ -298,15 +377,6 @@ impl BarRenderer {
                 }
             }
 
-            if !fmt_typo.is_null() {
-                GdipDeleteStringFormat(fmt_typo);
-            }
-            if !fmt_ellipsis.is_null() {
-                GdipDeleteStringFormat(fmt_ellipsis);
-            }
-            if !fmt_badge.is_null() {
-                GdipDeleteStringFormat(fmt_badge);
-            }
             GdipDeleteGraphics(g);
         }
 

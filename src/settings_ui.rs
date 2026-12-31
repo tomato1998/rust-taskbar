@@ -27,51 +27,57 @@ use std::ptr;
 use std::sync::Arc;
 use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect,
-    SetBkColor, SetBkMode, SetTextColor, DEFAULT_CHARSET, DEFAULT_PITCH, FW_BOLD, FW_NORMAL,
-    HBRUSH, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush,
+    DeleteDC, DeleteObject, EndPaint, FillRect, InvalidateRect, SelectObject, SetBkColor,
+    SetBkMode, SetTextColor, UpdateWindow, DEFAULT_CHARSET, DEFAULT_PITCH, FW_BOLD, FW_NORMAL,
+    HBRUSH, HDC, HFONT, OPAQUE, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetDlgCtrlID, GetWindowLongPtrW,
     GetWindowTextW, LoadCursorW, MessageBoxW, RegisterClassW, SendMessageW, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, BM_GETCHECK, BM_SETCHECK,
     BS_AUTOCHECKBOX, BS_OWNERDRAW, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
-    CBS_DROPDOWNLIST, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, ES_MULTILINE, ES_READONLY,
-    GWLP_USERDATA, IDC_ARROW, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL,
-    LBS_NOTIFY, MB_ICONINFORMATION, MB_OK, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_PAINT, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_CLIENTEDGE, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
-    WS_VSCROLL,
+    CBS_DROPDOWNLIST, ES_AUTOHSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, IDC_ARROW,
+    LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, LBS_NOTIFY, MB_ICONINFORMATION,
+    MB_OK, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC,
+    WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT,
+    WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_EX_CLIENTEDGE, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VSCROLL,
 };
 
 const SETTINGS_CLASS: &str = "RustTaskbarFluentSettingsWnd";
-const TAB_COUNT: usize = 6;
-const WIN_W_DIP: i32 = 860;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const TAB_COUNT: usize = 7;
+const WIN_W_DIP: i32 = 868;
 const WIN_H_DIP: i32 = 640;
-const SIDEBAR_W_DIP: i32 = 188;
+const SIDEBAR_W_DIP: i32 = 192;
 
 const TAB_TITLES: [&str; TAB_COUNT] = [
     "常规与停靠",
-    "优先级与滚动",
-    "股票与歌词",
+    "模块与优先级",
+    "网易云歌词",
+    "股票行情",
     "AI 任务监控",
-    "微信与通知",
+    "微信通知",
     "待办提醒",
 ];
 
 const TAB_SUBTITLES: [&str; TAB_COUNT] = [
     "配置任务栏嵌入方式、尺寸、无背景透明融合、空闲自动隐身与开机启动",
-    "为每个模块独立设定优先级、展示模式（常驻 / 仅事件通知 / 轮播）、通知时长与跑马灯",
-    "配置股票波动预警、长周期定时播报、独立字体与高对比度涨跌配色，以及网易云歌词同步",
-    "仅在执行 AI 任务时自动展示思考过程、当前步骤与额度信息，支持本地 HTTP Hook 推送",
+    "总控管理全部模块：设置优先级、触发策略（常驻 / 仅事件通知 / 轮播）、通知时长与跑马灯",
+    "配置网易云实时歌词同步、放歌常驻或仅事件通知、翻译歌词、时间轴偏移与本地缓存",
+    "配置自选股、波动预警、定时播报、独立字体与高对比度涨跌配色（支持自定义取色）",
+    "仅在执行 AI 任务时自动展示思考过程、当前步骤与额度，支持本地 HTTP Hook 推送",
     "平时静默不展示，仅在收到新微信通知时按优先级抢占展示，支持三级隐私脱敏",
-    "仅在到达提前提醒窗口或到期时触发提示，支持周期重复与快捷延后",
+    "仅在到达提前提醒窗口或到期时触发提示，支持周期重复、到点提示音与快捷延后",
 ];
 
-const TAB_ICONS: [&str; TAB_COUNT] = ["⚙", "☰", "◈", "✦", "◉", "✓"];
+const TAB_ICONS: [&str; TAB_COUNT] = ["⚙", "☰", "♪", "◈", "✦", "◉", "✓"];
 
 // Palette (Win32 COLORREF is 0x00BBGGRR)
 const CANVAS_BGR: u32 = 0x00FC_F8F6; // #F6F8FC
@@ -79,7 +85,7 @@ const SIDEBAR_BGR: u32 = 0x00F8_F3EF; // #EFF3F8
 const CARD_BGR: u32 = 0x00FF_FFFF; // #FFFFFF
 const TEXT_BGR: u32 = 0x003B_291E; // #1E293B
 
-// Tab 0 controls
+// Tab 0 controls (General & Docking)
 const ID_T0_DOCK_MODE: usize = 200;
 const ID_T0_ANCHOR: usize = 201;
 const ID_T0_WIDTH: usize = 202;
@@ -101,7 +107,7 @@ const ID_T0_APPLY: usize = 217;
 const ID_T0_EXPORT: usize = 218;
 const ID_T0_IMPORT: usize = 219;
 
-// Tab 1 controls (Priority, Display Mode & Per-Module Scroll)
+// Tab 1 controls (Global Module Manager: Priority, Display Mode & Scroll)
 const ID_T1_CAROUSEL_EN: usize = 300;
 const ID_T1_TRANSITION: usize = 301;
 const ID_T1_TRANS_MS: usize = 302;
@@ -121,65 +127,69 @@ const ID_T1_M_PAUSE_MS: usize = 315;
 const ID_T1_M_ITEM_CYCLE: usize = 316;
 const ID_T1_APPLY: usize = 317;
 
-// Tab 2 controls (Stock Alerts / Colors / Font + Lyrics)
-const ID_T2_STK_SYMBOLS: usize = 400;
-const ID_T2_STK_ALIASES: usize = 401;
-const ID_T2_STK_ALERT_SYMS: usize = 402;
-const ID_T2_STK_PERIODIC: usize = 403;
-const ID_T2_STK_ABS_PCT: usize = 404;
-const ID_T2_STK_DELTA_PCT: usize = 405;
-const ID_T2_STK_SCHEME: usize = 406;
-const ID_T2_STK_REFRESH: usize = 407;
-const ID_T2_STK_FONT_FAM: usize = 408;
-const ID_T2_STK_FONT_SIZE: usize = 409;
-const ID_T2_STK_UP_COLOR: usize = 410;
-const ID_T2_STK_DOWN_COLOR: usize = 411;
-const ID_T2_STK_FLAT_COLOR: usize = 412;
-const ID_T2_STK_NAME_COLOR: usize = 413;
-const ID_T2_STK_PRESET_LIGHT: usize = 414;
-const ID_T2_STK_PRESET_DARK: usize = 415;
-const ID_T2_LRC_TRANS: usize = 416;
-const ID_T2_LRC_NETEASE_ONLY: usize = 417;
-const ID_T2_LRC_OFFSET: usize = 418;
-const ID_T2_LRC_CLEAR_CACHE: usize = 419;
-const ID_T2_APPLY: usize = 420;
+// Tab 2 controls (NetEase Lyrics - dedicated)
+const ID_T2_LRC_MODE: usize = 400;
+const ID_T2_LRC_TRANS: usize = 401;
+const ID_T2_LRC_NETEASE_ONLY: usize = 402;
+const ID_T2_LRC_OFFSET: usize = 403;
+const ID_T2_LRC_CLEAR_CACHE: usize = 404;
+const ID_T2_APPLY: usize = 405;
 
-// Tab 3 controls (AI Monitor)
-const ID_T3_AI_AGY: usize = 500;
-const ID_T3_AI_CURSOR: usize = 501;
-const ID_T3_AI_QODER: usize = 502;
-const ID_T3_AI_DSH: usize = 503;
-const ID_T3_AI_THINKING: usize = 504;
-const ID_T3_AI_QUOTA: usize = 505;
-const ID_T3_AI_IDLE: usize = 506;
-const ID_T3_AI_WINDOW: usize = 507;
-const ID_T3_API_EN: usize = 508;
-const ID_T3_API_PORT: usize = 509;
-const ID_T3_API_TOKEN: usize = 510;
-const ID_T3_TEST_AI: usize = 511;
-const ID_T3_APPLY: usize = 512;
+// Tab 3 controls (Stock Quotes, Alerts, Font & Colors - dedicated)
+const ID_T3_STK_SYMBOLS: usize = 450;
+const ID_T3_STK_ALIASES: usize = 451;
+const ID_T3_STK_ALERT_SYMS: usize = 452;
+const ID_T3_STK_PERIODIC: usize = 453;
+const ID_T3_STK_ABS_PCT: usize = 454;
+const ID_T3_STK_DELTA_PCT: usize = 455;
+const ID_T3_STK_SCHEME: usize = 456;
+const ID_T3_STK_REFRESH: usize = 457;
+const ID_T3_STK_FONT_FAM: usize = 458;
+const ID_T3_STK_FONT_SIZE: usize = 459;
+const ID_T3_STK_UP_COLOR: usize = 460;
+const ID_T3_STK_DOWN_COLOR: usize = 461;
+const ID_T3_STK_FLAT_COLOR: usize = 462;
+const ID_T3_STK_NAME_COLOR: usize = 463;
+const ID_T3_STK_PRESET_LIGHT: usize = 464;
+const ID_T3_STK_PRESET_DARK: usize = 465;
+const ID_T3_APPLY: usize = 466;
 
-// Tab 4 controls (WeChat)
-const ID_T4_WX_PRIVACY: usize = 600;
-const ID_T4_WX_MAXCHARS: usize = 601;
-const ID_T4_WX_EXPIRE: usize = 602;
-const ID_T4_WX_TEST: usize = 603;
-const ID_T4_WX_CLEAR: usize = 604;
-const ID_T4_APPLY: usize = 605;
+// Tab 4 controls (AI Monitor - dedicated)
+const ID_T4_AI_AGY: usize = 500;
+const ID_T4_AI_CURSOR: usize = 501;
+const ID_T4_AI_QODER: usize = 502;
+const ID_T4_AI_DSH: usize = 503;
+const ID_T4_AI_THINKING: usize = 504;
+const ID_T4_AI_QUOTA: usize = 505;
+const ID_T4_AI_IDLE: usize = 506;
+const ID_T4_AI_WINDOW: usize = 507;
+const ID_T4_API_EN: usize = 508;
+const ID_T4_API_PORT: usize = 509;
+const ID_T4_API_TOKEN: usize = 510;
+const ID_T4_TEST_AI: usize = 511;
+const ID_T4_APPLY: usize = 512;
 
-// Tab 5 controls (Todo)
-const ID_T5_TODO_LIST: usize = 700;
-const ID_T5_TODO_TITLE: usize = 701;
-const ID_T5_TODO_DUE: usize = 702;
-const ID_T5_TODO_PRIO: usize = 703;
-const ID_T5_TODO_REPEAT: usize = 704;
-const ID_T5_TODO_ADD: usize = 705;
-const ID_T5_TODO_DONE: usize = 706;
-const ID_T5_TODO_SNOOZE: usize = 707;
-const ID_T5_TODO_DEL: usize = 708;
-const ID_T5_TODO_SOUND: usize = 709;
-const ID_T5_TODO_REMIND_MINS: usize = 710;
-const ID_T5_TODO_APPLY: usize = 711;
+// Tab 5 controls (WeChat - dedicated)
+const ID_T5_WX_PRIVACY: usize = 600;
+const ID_T5_WX_MAXCHARS: usize = 601;
+const ID_T5_WX_EXPIRE: usize = 602;
+const ID_T5_WX_TEST: usize = 603;
+const ID_T5_WX_CLEAR: usize = 604;
+const ID_T5_APPLY: usize = 605;
+
+// Tab 6 controls (Todo - dedicated)
+const ID_T6_TODO_LIST: usize = 700;
+const ID_T6_TODO_TITLE: usize = 701;
+const ID_T6_TODO_DUE: usize = 702;
+const ID_T6_TODO_PRIO: usize = 703;
+const ID_T6_TODO_REPEAT: usize = 704;
+const ID_T6_TODO_ADD: usize = 705;
+const ID_T6_TODO_DONE: usize = 706;
+const ID_T6_TODO_SNOOZE: usize = 707;
+const ID_T6_TODO_DEL: usize = 708;
+const ID_T6_TODO_SOUND: usize = 709;
+const ID_T6_TODO_REMIND_MINS: usize = 710;
+const ID_T6_TODO_APPLY: usize = 711;
 
 pub type ApplyConfigCallback = Box<dyn Fn(AppConfig)>;
 
@@ -200,6 +210,7 @@ struct SettingsState {
     on_closed: Box<dyn Fn()>,
     active_tab: usize,
     hover_tab: Option<usize>,
+    tracking_mouse: bool,
     selected_module: ModuleId,
     ordered_modules: Vec<ModuleId>,
     todo_ids: Vec<String>,
@@ -242,7 +253,7 @@ pub fn open_settings_window(
         let hinst: HINSTANCE = GetModuleHandleW(ptr::null());
         let cls_w = to_wide(SETTINGS_CLASS);
         let wc = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
+            style: 0,
             lpfnWndProc: Some(settings_wnd_proc),
             cbClsExtra: 0,
             cbWndExtra: 0,
@@ -256,11 +267,17 @@ pub fn open_settings_window(
         RegisterClassW(&wc);
 
         let title_w = to_wide("RustTaskbar 设置中心");
+        // Created hidden + WS_CLIPCHILDREN | WS_CLIPSIBLINGS to eliminate opening flash and mouse-hover flicker.
         let hwnd = CreateWindowExW(
             0,
             cls_w.as_ptr(),
             title_w.as_ptr(),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
+            WS_OVERLAPPED
+                | WS_CAPTION
+                | WS_SYSMENU
+                | WS_MINIMIZEBOX
+                | WS_CLIPCHILDREN
+                | WS_CLIPSIBLINGS,
             200,
             100,
             WIN_W_DIP,
@@ -334,6 +351,7 @@ pub fn open_settings_window(
             on_closed,
             active_tab: initial_tab.min(TAB_COUNT - 1),
             hover_tab: None,
+            tracking_mouse: false,
             selected_module: first_mod,
             ordered_modules,
             todo_ids: Vec::new(),
@@ -348,9 +366,11 @@ pub fn open_settings_window(
         let ptr_state = Box::into_raw(state);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr_state as isize);
 
+        // Build all child controls hidden first, activate ONLY initial_tab, then reveal window atomically.
         build_all_tabs(&mut *ptr_state, hinst);
         switch_tab(&mut *ptr_state, (*ptr_state).active_tab);
         ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
         SetForegroundWindow(hwnd);
         hwnd
     }
@@ -366,22 +386,25 @@ fn cards_for_tab(tab: usize) -> Vec<CardDef> {
         ],
         1 => vec![
             CardDef { x, y: 78, w, h: 78, title: "全局轮播与切换动效" },
-            CardDef { x, y: 168, w, h: 356, title: "模块优先级、触发模式与独立跑马灯" },
+            CardDef { x, y: 168, w, h: 356, title: "全部模块优先级、触发模式与跑马灯总控" },
         ],
         2 => vec![
-            CardDef { x, y: 78, w, h: 178, title: "股票自选、波动预警与定时播报" },
-            CardDef { x, y: 268, w, h: 132, title: "股票独立字体与高对比度涨跌配色" },
-            CardDef { x, y: 412, w, h: 112, title: "网易云歌词同步设置" },
+            CardDef { x, y: 78, w, h: 204, title: "网易云音乐实时歌词与展示策略" },
+            CardDef { x, y: 294, w, h: 190, title: "本地歌词缓存与工作方式说明" },
         ],
         3 => vec![
+            CardDef { x, y: 78, w, h: 208, title: "自选股、波动预警与定时播报" },
+            CardDef { x, y: 298, w, h: 184, title: "股票独立字体与高对比度涨跌配色" },
+        ],
+        4 => vec![
             CardDef { x, y: 78, w, h: 156, title: "AI 工具自动探测与思考 / 额度展示" },
             CardDef { x, y: 246, w, h: 278, title: "内置本地 HTTP Hook 上报服务" },
         ],
-        4 => vec![
-            CardDef { x, y: 78, w, h: 214, title: "微信系统通知捕获与隐私脱敏" },
-            CardDef { x, y: 304, w, h: 130, title: "静默策略说明" },
-        ],
         5 => vec![
+            CardDef { x, y: 78, w, h: 214, title: "微信系统通知捕获与隐私脱敏" },
+            CardDef { x, y: 304, w, h: 146, title: "静默策略说明" },
+        ],
+        6 => vec![
             CardDef { x, y: 78, w, h: 256, title: "待办列表与提前提醒策略" },
             CardDef { x, y: 346, w, h: 176, title: "新增待办提醒" },
         ],
@@ -392,17 +415,18 @@ fn cards_for_tab(tab: usize) -> Vec<CardDef> {
 unsafe fn build_all_tabs(st: &mut SettingsState, hinst: HINSTANCE) {
     build_tab0_general(st, hinst);
     build_tab1_modules(st, hinst);
-    build_tab2_stock_lyrics(st, hinst);
-    build_tab3_ai(st, hinst);
-    build_tab4_wechat(st, hinst);
-    build_tab5_todo(st, hinst);
+    build_tab2_lyrics(st, hinst);
+    build_tab3_stock(st, hinst);
+    build_tab4_ai(st, hinst);
+    build_tab5_wechat(st, hinst);
+    build_tab6_todo(st, hinst);
 }
 
 unsafe fn build_tab0_general(st: &mut SettingsState, hinst: HINSTANCE) {
     let x = SIDEBAR_W_DIP + 38;
     let c = &mut st.tab_controls[0];
 
-    // Card 1: Docking & Size (y = 114..226)
+    // Card 1: Docking & Size
     c.push(create_label(st.hwnd, hinst, "停靠模式:", x, 118, 72, 22, st.font_ui));
     let cb_dock = create_combo(st.hwnd, hinst, ID_T0_DOCK_MODE, x + 76, 114, 210, 120, st.font_ui);
     combo_add_items(cb_dock, &["任务栏嵌入 (推荐，无边框融合)", "任务栏悬浮覆盖 (Overlay)"]);
@@ -437,7 +461,7 @@ unsafe fn build_tab0_general(st: &mut SettingsState, hinst: HINSTANCE) {
     c.push(create_label(st.hwnd, hinst, "并排槽位:", x + 310, 194, 72, 22, st.font_ui));
     c.push(create_edit(st.hwnd, hinst, ID_T0_SLOTS, &st.cfg.bar.slot_count.to_string(), x + 386, 190, 56, 24, st.font_ui));
 
-    // Card 2: Appearance & Smart Idle (y = 286..500)
+    // Card 2: Appearance & Smart Idle
     c.push(create_label(st.hwnd, hinst, "主题配色:", x, 290, 72, 22, st.font_ui));
     let cb_theme = create_combo(st.hwnd, hinst, ID_T0_THEME, x + 76, 286, 160, 120, st.font_ui);
     combo_add_items(cb_theme, &["跟随任务栏 (自动)", "深色任务栏", "浅色任务栏"]);
@@ -459,14 +483,13 @@ unsafe fn build_tab0_general(st: &mut SettingsState, hinst: HINSTANCE) {
     c.push(create_label(st.hwnd, hinst, "全局字号:", x + 292, 328, 68, 22, st.font_ui));
     c.push(create_edit(st.hwnd, hinst, ID_T0_FONT_SIZE, &format!("{:.0}", st.cfg.appearance.font_size), x + 364, 324, 56, 24, st.font_ui));
 
-    c.push(create_checkbox(st.hwnd, hinst, ID_T0_HIDE_IDLE, "所有模块均空闲/无通知时自动隐藏任务栏条（推荐）", x, 368, 420, 22, st.cfg.bar.hide_when_idle, st.font_bold));
+    c.push(create_checkbox(st.hwnd, hinst, ID_T0_HIDE_IDLE, "所有模块均空闲/无通知时自动隐藏任务栏条（推荐）", x, 368, 430, 22, st.cfg.bar.hide_when_idle, st.font_bold));
     c.push(create_checkbox(st.hwnd, hinst, ID_T0_SHOW_BADGE, "显示左侧彩色模块徽章", x, 400, 220, 22, st.cfg.appearance.show_module_badge, st.font_ui));
     c.push(create_checkbox(st.hwnd, hinst, ID_T0_PAUSE_HOVER, "鼠标悬停时暂停轮播与跑马灯", x + 245, 400, 260, 22, st.cfg.bar.pause_on_hover, st.font_ui));
     c.push(create_checkbox(st.hwnd, hinst, ID_T0_HIDE_FS, "全屏应用时自动避让隐藏", x, 432, 220, 22, st.cfg.bar.hide_in_fullscreen, st.font_ui));
     c.push(create_checkbox(st.hwnd, hinst, ID_T0_ALLOW_DRAG, "允许 Alt+左键拖拽位置与右边缘调宽", x + 245, 432, 290, 22, st.cfg.bar.allow_drag, st.font_ui));
     c.push(create_checkbox(st.hwnd, hinst, ID_T0_AUTOSTART, "随 Windows 开机自动启动", x, 466, 240, 22, autostart::is_autostart_enabled(), st.font_ui));
 
-    // Action bar
     c.push(create_owner_button(st.hwnd, hinst, ID_T0_APPLY, "保存并立即应用", x - 16, 536, 156, 36, st.font_bold));
     c.push(create_button(st.hwnd, hinst, ID_T0_EXPORT, "导出配置 TOML...", x + 158, 536, 145, 36, st.font_ui));
     c.push(create_button(st.hwnd, hinst, ID_T0_IMPORT, "导入配置 TOML...", x + 318, 536, 145, 36, st.font_ui));
@@ -499,28 +522,28 @@ unsafe fn build_tab1_modules(st: &mut SettingsState, hinst: HINSTANCE) {
         WS_EX_CLIENTEDGE,
         to_wide("LISTBOX").as_ptr(),
         ptr::null(),
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY as u32,
+        WS_CHILD | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY as u32,
         sc(x, s),
         sc(208, s),
-        sc(230, s),
+        sc(232, s),
         sc(260, s),
         st.hwnd,
         ID_T1_MOD_LIST as _,
         hinst,
         ptr::null(),
     );
-    SendMessageW(lb, WM_SETFONT, st.font_ui as WPARAM, 1);
+    SendMessageW(lb, WM_SETFONT, st.font_ui as WPARAM, 0);
     c.push(lb);
 
-    c.push(create_button(st.hwnd, hinst, ID_T1_MOVE_UP, "↑ 上移顺序", x, 476, 108, 30, st.font_ui));
-    c.push(create_button(st.hwnd, hinst, ID_T1_MOVE_DOWN, "↓ 下移顺序", x + 122, 476, 108, 30, st.font_ui));
+    c.push(create_button(st.hwnd, hinst, ID_T1_MOVE_UP, "↑ 上移顺序", x, 476, 110, 30, st.font_ui));
+    c.push(create_button(st.hwnd, hinst, ID_T1_MOVE_DOWN, "↓ 下移顺序", x + 122, 476, 110, 30, st.font_ui));
 
-    let rx = x + 248;
+    let rx = x + 250;
     c.push(create_checkbox(st.hwnd, hinst, ID_T1_M_ENABLED, "启用当前模块", rx, 208, 130, 22, true, st.font_bold));
     c.push(create_checkbox(st.hwnd, hinst, ID_T1_M_SKIP_EMPTY, "空内容自动隐藏", rx + 148, 208, 150, 22, true, st.font_ui));
 
     c.push(create_label(st.hwnd, hinst, "展示策略:", rx, 244, 68, 22, st.font_ui));
-    let cb_dm = create_combo(st.hwnd, hinst, ID_T1_M_DISP_MODE, rx + 72, 240, 250, 120, st.font_ui);
+    let cb_dm = create_combo(st.hwnd, hinst, ID_T1_M_DISP_MODE, rx + 72, 240, 252, 120, st.font_ui);
     combo_add_items(
         cb_dm,
         &[
@@ -539,7 +562,7 @@ unsafe fn build_tab1_modules(st: &mut SettingsState, hinst: HINSTANCE) {
     c.push(create_checkbox(st.hwnd, hinst, ID_T1_M_MARQUEE, "启用横向跑马灯滚动", rx, 318, 180, 22, true, st.font_ui));
 
     c.push(create_label(st.hwnd, hinst, "滚动样式:", rx, 352, 68, 22, st.font_ui));
-    let cb_sc = create_combo(st.hwnd, hinst, ID_T1_M_SCROLL_STYLE, rx + 72, 348, 250, 120, st.font_ui);
+    let cb_sc = create_combo(st.hwnd, hinst, ID_T1_M_SCROLL_STYLE, rx + 72, 348, 252, 120, st.font_ui);
     combo_add_items(cb_sc, &["超宽自动跑马灯", "连续走马灯滚动带", "静态截断省略(...)"]);
     c.push(cb_sc);
 
@@ -556,7 +579,7 @@ unsafe fn build_tab1_modules(st: &mut SettingsState, hinst: HINSTANCE) {
     c.push(create_label(
         st.hwnd,
         hinst,
-        "提示：优先级数值越大越优先（默认 微信95 > 待办90 > AI80 > 股票70 > 歌词50）。",
+        "提示：优先级越高越先抢占（默认 微信95 > 待办90 > AI80 > 股票70 > 歌词50）。",
         rx,
         466,
         335,
@@ -564,89 +587,205 @@ unsafe fn build_tab1_modules(st: &mut SettingsState, hinst: HINSTANCE) {
         st.font_ui,
     ));
 
-    c.push(create_owner_button(st.hwnd, hinst, ID_T1_APPLY, "保存并应用优先级与滚动配置", x - 16, 536, 236, 36, st.font_bold));
+    c.push(create_owner_button(st.hwnd, hinst, ID_T1_APPLY, "保存并应用模块优先级设置", x - 16, 536, 226, 36, st.font_bold));
 
     refresh_module_listbox(st);
     populate_selected_module_fields(st);
 }
 
-unsafe fn build_tab2_stock_lyrics(st: &mut SettingsState, hinst: HINSTANCE) {
+unsafe fn build_tab2_lyrics(st: &mut SettingsState, hinst: HINSTANCE) {
     let x = SIDEBAR_W_DIP + 38;
     let c = &mut st.tab_controls[2];
+    let lrc = &st.cfg.modules.lyrics;
+
+    // Card 1: NetEase Lyrics & Display Mode
+    c.push(create_label(st.hwnd, hinst, "歌词展示方式:", x, 120, 96, 22, st.font_ui));
+    let cb_mode = create_combo(st.hwnd, hinst, ID_T2_LRC_MODE, x + 102, 116, 320, 120, st.font_ui);
+    combo_add_items(
+        cb_mode,
+        &[
+            "放歌时常驻展示，暂停/不放歌时自动隐藏（推荐）",
+            "仅在切歌或开始播放时事件通知（按通知时长收起）",
+            "参与常规轮播（与同优先级模块轮换）",
+        ],
+    );
+    combo_set_sel(
+        cb_mode,
+        match lrc.playback.display_mode {
+            ModuleDisplayMode::AlwaysWhenActive => 0,
+            ModuleDisplayMode::EventOnly => 1,
+            ModuleDisplayMode::Carousel => 2,
+        },
+    );
+    c.push(cb_mode);
+
+    c.push(create_checkbox(
+        st.hwnd,
+        hinst,
+        ID_T2_LRC_TRANS,
+        "优先同时显示中文翻译歌词（外语歌曲适用）",
+        x,
+        160,
+        360,
+        22,
+        lrc.show_translation,
+        st.font_ui,
+    ));
+    c.push(create_checkbox(
+        st.hwnd,
+        hinst,
+        ID_T2_LRC_NETEASE_ONLY,
+        "仅监听网易云音乐（忽略浏览器或其他播放器）",
+        x,
+        192,
+        360,
+        22,
+        lrc.prefer_netease_only,
+        st.font_ui,
+    ));
+
+    c.push(create_label(st.hwnd, hinst, "歌词时间轴偏移(ms):", x, 232, 132, 22, st.font_ui));
+    c.push(create_edit(
+        st.hwnd,
+        hinst,
+        ID_T2_LRC_OFFSET,
+        &lrc.lyric_offset_ms.to_string(),
+        x + 138,
+        228,
+        80,
+        24,
+        st.font_ui,
+    ));
+    c.push(create_label(
+        st.hwnd,
+        hinst,
+        "正值提前显示，负值延后显示",
+        x + 228,
+        232,
+        220,
+        22,
+        st.font_ui,
+    ));
+
+    // Card 2: Cache & Tips
+    c.push(create_label(
+        st.hwnd,
+        hinst,
+        "• 自动通过 Windows 系统媒体控制 (SMTC) 与网易云本地播放列表匹配歌曲并同步 LRC 歌词，无需开启桌面歌词。\r\n• 歌词默认优先级为 50：当微信、待办、AI 任务或股票预警触发时会自动礼让，结束后无缝恢复歌词。\r\n• 若某首歌歌词匹配异常，可点击下方按钮清空本地缓存重新拉取。",
+        x,
+        334,
+        565,
+        96,
+        st.font_ui,
+    ));
+    c.push(create_button(
+        st.hwnd,
+        hinst,
+        ID_T2_LRC_CLEAR_CACHE,
+        "清空本地歌词缓存",
+        x,
+        438,
+        155,
+        30,
+        st.font_ui,
+    ));
+
+    c.push(create_owner_button(
+        st.hwnd,
+        hinst,
+        ID_T2_APPLY,
+        "保存并应用歌词设置",
+        x - 16,
+        536,
+        190,
+        36,
+        st.font_bold,
+    ));
+}
+
+unsafe fn build_tab3_stock(st: &mut SettingsState, hinst: HINSTANCE) {
+    let x = SIDEBAR_W_DIP + 38;
+    let c = &mut st.tab_controls[3];
     let stk = &st.cfg.modules.stock;
 
-    // Card 1: Stock symbols & alerts (y = 112..246)
-    c.push(create_label(st.hwnd, hinst, "自选代码:", x, 114, 68, 22, st.font_ui));
-    c.push(create_edit(st.hwnd, hinst, ID_T2_STK_SYMBOLS, &stk.symbols.join(","), x + 72, 110, 245, 24, st.font_ui));
-    c.push(create_label(st.hwnd, hinst, "简称别名:", x + 328, 114, 66, 22, st.font_ui));
+    // Card 1: Stock symbols, alerts & periodic broadcast
+    c.push(create_label(st.hwnd, hinst, "自选代码:", x, 118, 68, 22, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T3_STK_SYMBOLS, &stk.symbols.join(","), x + 72, 114, 245, 24, st.font_ui));
+    c.push(create_label(st.hwnd, hinst, "简称别名:", x + 328, 118, 66, 22, st.font_ui));
     let alias_str: Vec<String> = stk.aliases.iter().map(|(k, v)| format!("{k}={v}")).collect();
-    c.push(create_edit(st.hwnd, hinst, ID_T2_STK_ALIASES, &alias_str.join(","), x + 398, 110, 178, 24, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T3_STK_ALIASES, &alias_str.join(","), x + 398, 114, 178, 24, st.font_ui));
 
-    c.push(create_label(st.hwnd, hinst, "预警代码(空=全选):", x, 148, 122, 22, st.font_ui));
-    c.push(create_edit(st.hwnd, hinst, ID_T2_STK_ALERT_SYMS, &stk.alert_symbols.join(","), x + 126, 144, 190, 24, st.font_ui));
-    c.push(create_label(st.hwnd, hinst, "定时播报(秒,0关):", x + 328, 148, 118, 22, st.font_ui));
-    c.push(create_edit(st.hwnd, hinst, ID_T2_STK_PERIODIC, &stk.periodic_interval_secs.to_string(), x + 450, 144, 60, 24, st.font_ui));
-    c.push(create_label(st.hwnd, hinst, "(180=3分)", x + 514, 148, 66, 22, st.font_ui));
+    c.push(create_label(st.hwnd, hinst, "预警代码(空=全选):", x, 156, 122, 22, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T3_STK_ALERT_SYMS, &stk.alert_symbols.join(","), x + 126, 152, 190, 24, st.font_ui));
+    c.push(create_label(st.hwnd, hinst, "定时播报(秒,0关):", x + 328, 156, 118, 22, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T3_STK_PERIODIC, &stk.periodic_interval_secs.to_string(), x + 450, 152, 60, 24, st.font_ui));
+    c.push(create_label(st.hwnd, hinst, "(180=3分)", x + 514, 156, 66, 22, st.font_ui));
 
-    c.push(create_label(st.hwnd, hinst, "日涨跌预警(%):", x, 182, 98, 22, st.font_ui));
-    c.push(create_edit(st.hwnd, hinst, ID_T2_STK_ABS_PCT, &format!("{:.1}", stk.alert_abs_pct), x + 102, 178, 52, 24, st.font_ui));
-    c.push(create_label(st.hwnd, hinst, "短时异动(%):", x + 166, 182, 86, 22, st.font_ui));
-    c.push(create_edit(st.hwnd, hinst, ID_T2_STK_DELTA_PCT, &format!("{:.1}", stk.alert_delta_pct), x + 256, 178, 52, 24, st.font_ui));
-    c.push(create_label(st.hwnd, hinst, "拉取间隔(秒):", x + 328, 182, 88, 22, st.font_ui));
-    c.push(create_edit(st.hwnd, hinst, ID_T2_STK_REFRESH, &stk.refresh_secs.to_string(), x + 420, 178, 52, 24, st.font_ui));
+    c.push(create_label(st.hwnd, hinst, "日涨跌预警(%):", x, 194, 98, 22, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T3_STK_ABS_PCT, &format!("{:.1}", stk.alert_abs_pct), x + 102, 190, 56, 24, st.font_ui));
+    c.push(create_label(st.hwnd, hinst, "短时异动(%):", x + 170, 194, 86, 22, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T3_STK_DELTA_PCT, &format!("{:.1}", stk.alert_delta_pct), x + 260, 190, 56, 24, st.font_ui));
+    c.push(create_label(st.hwnd, hinst, "拉取间隔(秒):", x + 328, 194, 88, 22, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T3_STK_REFRESH, &stk.refresh_secs.to_string(), x + 420, 190, 56, 24, st.font_ui));
 
-    c.push(create_label(st.hwnd, hinst, "涨跌习惯:", x, 216, 68, 22, st.font_ui));
-    let cb_sc = create_combo(st.hwnd, hinst, ID_T2_STK_SCHEME, x + 72, 212, 175, 100, st.font_ui);
+    c.push(create_label(st.hwnd, hinst, "涨跌习惯:", x, 232, 68, 22, st.font_ui));
+    let cb_sc = create_combo(st.hwnd, hinst, ID_T3_STK_SCHEME, x + 72, 228, 185, 100, st.font_ui);
     combo_add_items(cb_sc, &["红涨绿跌 (A股/港股)", "绿涨红跌 (美股)"]);
     combo_set_sel(cb_sc, match stk.color_scheme { StockColorScheme::Cn => 0, StockColorScheme::Us => 1 });
     c.push(cb_sc);
+    c.push(create_label(st.hwnd, hinst, "代码格式：sh000001,sz000858,hk00700,usNVDA", x + 270, 232, 310, 22, st.font_ui));
 
-    // Card 2: Stock Font & Custom Colors (y = 302..392)
-    c.push(create_label(st.hwnd, hinst, "股票字体(空=全局):", x, 306, 120, 22, st.font_ui));
-    c.push(create_edit(st.hwnd, hinst, ID_T2_STK_FONT_FAM, &stk.font_family, x + 124, 302, 155, 24, st.font_ui));
-    c.push(create_label(st.hwnd, hinst, "字号(0=全局):", x + 290, 306, 86, 22, st.font_ui));
-    c.push(create_edit(st.hwnd, hinst, ID_T2_STK_FONT_SIZE, &format!("{:.0}", stk.font_size), x + 378, 302, 48, 24, st.font_ui));
-    c.push(create_button(st.hwnd, hinst, ID_T2_STK_PRESET_LIGHT, "浅色高对比", x + 436, 300, 72, 28, st.font_ui));
-    c.push(create_button(st.hwnd, hinst, ID_T2_STK_PRESET_DARK, "深色鲜亮", x + 514, 300, 64, 28, st.font_ui));
+    // Card 2: Stock independent font & custom colors
+    c.push(create_label(st.hwnd, hinst, "股票字体(空=全局):", x, 338, 120, 22, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T3_STK_FONT_FAM, &stk.font_family, x + 124, 334, 155, 24, st.font_ui));
+    c.push(create_label(st.hwnd, hinst, "字号(0=全局):", x + 290, 338, 86, 22, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T3_STK_FONT_SIZE, &format!("{:.0}", stk.font_size), x + 378, 334, 48, 24, st.font_ui));
+    c.push(create_button(st.hwnd, hinst, ID_T3_STK_PRESET_LIGHT, "浅色高对比", x + 436, 332, 72, 28, st.font_ui));
+    c.push(create_button(st.hwnd, hinst, ID_T3_STK_PRESET_DARK, "深色鲜亮", x + 514, 332, 64, 28, st.font_ui));
 
-    c.push(create_owner_button(st.hwnd, hinst, ID_T2_STK_UP_COLOR, "上涨颜色", x, 344, 134, 34, st.font_ui));
-    c.push(create_owner_button(st.hwnd, hinst, ID_T2_STK_DOWN_COLOR, "下跌颜色", x + 146, 344, 134, 34, st.font_ui));
-    c.push(create_owner_button(st.hwnd, hinst, ID_T2_STK_FLAT_COLOR, "平盘颜色", x + 292, 344, 134, 34, st.font_ui));
-    c.push(create_owner_button(st.hwnd, hinst, ID_T2_STK_NAME_COLOR, "名称颜色", x + 438, 344, 134, 34, st.font_ui));
+    c.push(create_owner_button(st.hwnd, hinst, ID_T3_STK_UP_COLOR, "上涨颜色", x, 378, 136, 36, st.font_ui));
+    c.push(create_owner_button(st.hwnd, hinst, ID_T3_STK_DOWN_COLOR, "下跌颜色", x + 148, 378, 136, 36, st.font_ui));
+    c.push(create_owner_button(st.hwnd, hinst, ID_T3_STK_FLAT_COLOR, "平盘颜色", x + 296, 378, 136, 36, st.font_ui));
+    c.push(create_owner_button(st.hwnd, hinst, ID_T3_STK_NAME_COLOR, "名称颜色", x + 444, 378, 136, 36, st.font_ui));
 
-    // Card 3: NetEase Lyrics (y = 446..514)
-    c.push(create_checkbox(st.hwnd, hinst, ID_T2_LRC_TRANS, "显示中文翻译歌词", x, 450, 175, 22, st.cfg.modules.lyrics.show_translation, st.font_ui));
-    c.push(create_checkbox(st.hwnd, hinst, ID_T2_LRC_NETEASE_ONLY, "仅监听网易云（忽略浏览器媒体）", x + 190, 450, 260, 22, st.cfg.modules.lyrics.prefer_netease_only, st.font_ui));
-    c.push(create_label(st.hwnd, hinst, "时间轴偏移(ms):", x, 484, 106, 22, st.font_ui));
-    c.push(create_edit(st.hwnd, hinst, ID_T2_LRC_OFFSET, &st.cfg.modules.lyrics.lyric_offset_ms.to_string(), x + 110, 480, 72, 24, st.font_ui));
-    c.push(create_button(st.hwnd, hinst, ID_T2_LRC_CLEAR_CACHE, "清空本地歌词缓存", x + 204, 478, 145, 28, st.font_ui));
+    c.push(create_label(
+        st.hwnd,
+        hinst,
+        "点击上方色块可自由取色并实时预览生效；推荐根据任务栏浅/深背景选用「浅色高对比」或「深色鲜亮」预设。",
+        x,
+        426,
+        575,
+        44,
+        st.font_ui,
+    ));
 
-    c.push(create_owner_button(st.hwnd, hinst, ID_T2_APPLY, "保存并应用股票与歌词设置", x - 16, 536, 240, 36, st.font_bold));
+    c.push(create_owner_button(st.hwnd, hinst, ID_T3_APPLY, "保存并应用股票设置", x - 16, 536, 190, 36, st.font_bold));
 }
 
-unsafe fn build_tab3_ai(st: &mut SettingsState, hinst: HINSTANCE) {
+unsafe fn build_tab4_ai(st: &mut SettingsState, hinst: HINSTANCE) {
     let x = SIDEBAR_W_DIP + 38;
-    let c = &mut st.tab_controls[3];
+    let c = &mut st.tab_controls[4];
     let ai = &st.cfg.modules.ai_tasks;
 
-    c.push(create_checkbox(st.hwnd, hinst, ID_T3_AI_AGY, "Antigravity (思考/步骤/模型)", x, 114, 240, 22, ai.watch_antigravity, st.font_ui));
-    c.push(create_checkbox(st.hwnd, hinst, ID_T3_AI_CURSOR, "Cursor (Agent Worker)", x + 265, 114, 240, 22, ai.watch_cursor, st.font_ui));
-    c.push(create_checkbox(st.hwnd, hinst, ID_T3_AI_QODER, "Qoder CN IDE (ChatEditing)", x, 144, 240, 22, ai.watch_qoder, st.font_ui));
-    c.push(create_checkbox(st.hwnd, hinst, ID_T3_AI_DSH, "DeepSeek Harness (任务与操作)", x + 265, 144, 260, 22, ai.watch_deepseek_harness, st.font_ui));
+    c.push(create_checkbox(st.hwnd, hinst, ID_T4_AI_AGY, "Antigravity (思考/步骤/模型)", x, 114, 240, 22, ai.watch_antigravity, st.font_ui));
+    c.push(create_checkbox(st.hwnd, hinst, ID_T4_AI_CURSOR, "Cursor (Agent Worker)", x + 265, 114, 240, 22, ai.watch_cursor, st.font_ui));
+    c.push(create_checkbox(st.hwnd, hinst, ID_T4_AI_QODER, "Qoder CN IDE (ChatEditing)", x, 144, 240, 22, ai.watch_qoder, st.font_ui));
+    c.push(create_checkbox(st.hwnd, hinst, ID_T4_AI_DSH, "DeepSeek Harness (任务与操作)", x + 265, 144, 260, 22, ai.watch_deepseek_harness, st.font_ui));
 
-    c.push(create_checkbox(st.hwnd, hinst, ID_T3_AI_THINKING, "展示思考过程 / 执行步骤", x, 178, 210, 22, ai.show_thinking, st.font_ui));
-    c.push(create_checkbox(st.hwnd, hinst, ID_T3_AI_QUOTA, "展示额度 / 模型信息", x + 215, 178, 175, 22, ai.show_quota, st.font_ui));
-    c.push(create_checkbox(st.hwnd, hinst, ID_T3_AI_IDLE, "空闲时也显示", x + 400, 178, 130, 22, ai.show_idle_tools, st.font_ui));
+    c.push(create_checkbox(st.hwnd, hinst, ID_T4_AI_THINKING, "展示思考过程 / 执行步骤", x, 178, 210, 22, ai.show_thinking, st.font_ui));
+    c.push(create_checkbox(st.hwnd, hinst, ID_T4_AI_QUOTA, "展示额度 / 模型信息", x + 215, 178, 175, 22, ai.show_quota, st.font_ui));
+    c.push(create_checkbox(st.hwnd, hinst, ID_T4_AI_IDLE, "空闲时也显示", x + 400, 178, 130, 22, ai.show_idle_tools, st.font_ui));
 
-    c.push(create_label(st.hwnd, hinst, "活跃判定窗口(秒):", x, 206, 120, 22, st.font_ui));
-    c.push(create_edit(st.hwnd, hinst, ID_T3_AI_WINDOW, &ai.active_window_secs.to_string(), x + 124, 202, 65, 24, st.font_ui));
+    c.push(create_label(st.hwnd, hinst, "无变化超时归零(秒):", x, 206, 130, 22, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T4_AI_WINDOW, &ai.active_window_secs.to_string(), x + 134, 202, 62, 24, st.font_ui));
+    c.push(create_label(st.hwnd, hinst, "（仅真实任务推进时展示，空闲不误报）", x + 204, 206, 280, 22, st.font_ui));
 
     // Card 2: HTTP Hook API
-    c.push(create_checkbox(st.hwnd, hinst, ID_T3_API_EN, "启用本地 HTTP Hook 服务 (127.0.0.1)", x, 284, 265, 22, st.cfg.local_api.enabled, st.font_ui));
+    c.push(create_checkbox(st.hwnd, hinst, ID_T4_API_EN, "启用本地 HTTP Hook 服务 (127.0.0.1)", x, 284, 265, 22, st.cfg.local_api.enabled, st.font_ui));
     c.push(create_label(st.hwnd, hinst, "端口:", x + 280, 286, 40, 22, st.font_ui));
-    c.push(create_edit(st.hwnd, hinst, ID_T3_API_PORT, &st.cfg.local_api.port.to_string(), x + 324, 282, 66, 24, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T4_API_PORT, &st.cfg.local_api.port.to_string(), x + 324, 282, 66, 24, st.font_ui));
     c.push(create_label(st.hwnd, hinst, "Token(可选):", x, 318, 86, 22, st.font_ui));
-    c.push(create_edit(st.hwnd, hinst, ID_T3_API_TOKEN, &st.cfg.local_api.auth_token, x + 90, 314, 300, 24, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T4_API_TOKEN, &st.cfg.local_api.auth_token, x + 90, 314, 300, 24, st.font_ui));
 
     let sample = format!(
         "PowerShell Hook 示例（支持 thinking 思考与 quota 额度字段）:\r\nInvoke-RestMethod -Method Post -Uri http://127.0.0.1:{}/api/ai/status `\r\n  -ContentType 'application/json; charset=utf-8' `\r\n  -Body '{{\"tool\":\"antigravity\",\"task\":\"重构模块\",\"thinking\":\"分析边界条件\",\"quota\":\"额度 86%\",\"status\":\"thinking\",\"progress\":65}}'",
@@ -657,7 +796,7 @@ unsafe fn build_tab3_ai(st: &mut SettingsState, hinst: HINSTANCE) {
         WS_EX_CLIENTEDGE,
         to_wide("EDIT").as_ptr(),
         to_wide(&sample).as_ptr(),
-        WS_CHILD | WS_VISIBLE | ES_MULTILINE as u32 | ES_READONLY as u32 | WS_VSCROLL,
+        WS_CHILD | ES_MULTILINE as u32 | ES_READONLY as u32 | WS_VSCROLL,
         sc(x, s),
         sc(352, s),
         sc(570, s),
@@ -667,19 +806,19 @@ unsafe fn build_tab3_ai(st: &mut SettingsState, hinst: HINSTANCE) {
         hinst,
         ptr::null(),
     );
-    SendMessageW(ro_edit, WM_SETFONT, st.font_ui as WPARAM, 1);
+    SendMessageW(ro_edit, WM_SETFONT, st.font_ui as WPARAM, 0);
     c.push(ro_edit);
 
-    c.push(create_owner_button(st.hwnd, hinst, ID_T3_APPLY, "保存并应用 AI 设置", x - 16, 536, 176, 36, st.font_bold));
-    c.push(create_button(st.hwnd, hinst, ID_T3_TEST_AI, "推送模拟 AI 思考+额度测试", x + 178, 536, 205, 36, st.font_ui));
+    c.push(create_owner_button(st.hwnd, hinst, ID_T4_APPLY, "保存并应用 AI 设置", x - 16, 536, 176, 36, st.font_bold));
+    c.push(create_button(st.hwnd, hinst, ID_T4_TEST_AI, "推送模拟 AI 思考+额度测试", x + 178, 536, 205, 36, st.font_ui));
 }
 
-unsafe fn build_tab4_wechat(st: &mut SettingsState, hinst: HINSTANCE) {
+unsafe fn build_tab5_wechat(st: &mut SettingsState, hinst: HINSTANCE) {
     let x = SIDEBAR_W_DIP + 38;
-    let c = &mut st.tab_controls[4];
+    let c = &mut st.tab_controls[5];
 
     c.push(create_label(st.hwnd, hinst, "隐私显示模式:", x, 118, 96, 22, st.font_ui));
-    let cb_p = create_combo(st.hwnd, hinst, ID_T4_WX_PRIVACY, x + 100, 114, 260, 120, st.font_ui);
+    let cb_p = create_combo(st.hwnd, hinst, ID_T5_WX_PRIVACY, x + 100, 114, 260, 120, st.font_ui);
     combo_add_items(
         cb_p,
         &[
@@ -699,95 +838,119 @@ unsafe fn build_tab4_wechat(st: &mut SettingsState, hinst: HINSTANCE) {
     c.push(cb_p);
 
     c.push(create_label(st.hwnd, hinst, "正文最大显示字数:", x, 158, 126, 22, st.font_ui));
-    c.push(create_edit(st.hwnd, hinst, ID_T4_WX_MAXCHARS, &st.cfg.modules.wechat.max_preview_chars.to_string(), x + 132, 154, 70, 24, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T5_WX_MAXCHARS, &st.cfg.modules.wechat.max_preview_chars.to_string(), x + 132, 154, 70, 24, st.font_ui));
 
     c.push(create_label(st.hwnd, hinst, "历史记录过期(分钟):", x, 198, 126, 22, st.font_ui));
-    c.push(create_edit(st.hwnd, hinst, ID_T4_WX_EXPIRE, &st.cfg.modules.wechat.auto_expire_mins.to_string(), x + 132, 194, 70, 24, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T5_WX_EXPIRE, &st.cfg.modules.wechat.auto_expire_mins.to_string(), x + 132, 194, 70, 24, st.font_ui));
 
     c.push(create_label(
         st.hwnd,
         hinst,
-        "• 微信模块默认采用「仅事件触发通知」策略（优先级 95），平时完全不在任务栏占用空间。\r\n• 收到新消息时立即抢占展示（默认 10 秒，可在「优先级与滚动」页调整），超时自动收起。\r\n• 左键点击通知条可快速置前微信并清零未读提示；数据仅从系统通知库只读快照读取。",
+        "• 微信模块默认采用「仅事件触发通知」策略（优先级 95），平时完全不在任务栏占用空间。\r\n• 收到新消息时立即抢占展示（默认 10 秒，可在「模块与优先级」页调整），超时自动收起。\r\n• 左键点击通知条可快速置前微信并清零未读提示；数据仅从系统通知库只读快照读取。",
         x,
-        340,
+        344,
         565,
-        78,
+        82,
         st.font_ui,
     ));
 
-    c.push(create_owner_button(st.hwnd, hinst, ID_T4_APPLY, "保存微信设置", x - 16, 536, 150, 36, st.font_bold));
-    c.push(create_button(st.hwnd, hinst, ID_T4_WX_TEST, "发送一条测试微信通知", x + 150, 536, 175, 36, st.font_ui));
-    c.push(create_button(st.hwnd, hinst, ID_T4_WX_CLEAR, "清空所有未读", x + 340, 536, 130, 36, st.font_ui));
+    c.push(create_owner_button(st.hwnd, hinst, ID_T5_APPLY, "保存微信设置", x - 16, 536, 150, 36, st.font_bold));
+    c.push(create_button(st.hwnd, hinst, ID_T5_WX_TEST, "发送一条测试微信通知", x + 150, 536, 175, 36, st.font_ui));
+    c.push(create_button(st.hwnd, hinst, ID_T5_WX_CLEAR, "清空所有未读", x + 340, 536, 130, 36, st.font_ui));
 }
 
-unsafe fn build_tab5_todo(st: &mut SettingsState, hinst: HINSTANCE) {
+unsafe fn build_tab6_todo(st: &mut SettingsState, hinst: HINSTANCE) {
     let x = SIDEBAR_W_DIP + 38;
-    let c = &mut st.tab_controls[5];
+    let c = &mut st.tab_controls[6];
 
-    c.push(create_checkbox(st.hwnd, hinst, ID_T5_TODO_SOUND, "到点提醒时播放提示音", x, 114, 190, 22, st.cfg.modules.todo.play_sound_on_due, st.font_ui));
+    c.push(create_checkbox(st.hwnd, hinst, ID_T6_TODO_SOUND, "到点提醒时播放提示音", x, 114, 190, 22, st.cfg.modules.todo.play_sound_on_due, st.font_ui));
     c.push(create_label(st.hwnd, hinst, "提前提醒(分钟):", x + 210, 116, 102, 22, st.font_ui));
-    c.push(create_edit(st.hwnd, hinst, ID_T5_TODO_REMIND_MINS, &st.cfg.modules.todo.remind_before_mins.to_string(), x + 316, 112, 54, 24, st.font_ui));
-    c.push(create_button(st.hwnd, hinst, ID_T5_TODO_APPLY, "保存提醒策略", x + 382, 110, 108, 28, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T6_TODO_REMIND_MINS, &st.cfg.modules.todo.remind_before_mins.to_string(), x + 316, 112, 54, 24, st.font_ui));
+    c.push(create_button(st.hwnd, hinst, ID_T6_TODO_APPLY, "保存提醒策略", x + 382, 110, 108, 28, st.font_ui));
 
     let s = st.dpi_scale;
     let lb = CreateWindowExW(
         WS_EX_CLIENTEDGE,
         to_wide("LISTBOX").as_ptr(),
         ptr::null(),
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY as u32,
+        WS_CHILD | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY as u32,
         sc(x, s),
         sc(148, s),
         sc(570, s),
         sc(138, s),
         st.hwnd,
-        ID_T5_TODO_LIST as _,
+        ID_T6_TODO_LIST as _,
         hinst,
         ptr::null(),
     );
-    SendMessageW(lb, WM_SETFONT, st.font_ui as WPARAM, 1);
+    SendMessageW(lb, WM_SETFONT, st.font_ui as WPARAM, 0);
     c.push(lb);
 
-    c.push(create_button(st.hwnd, hinst, ID_T5_TODO_DONE, "✔ 标记完成", x, 294, 118, 30, st.font_ui));
-    c.push(create_button(st.hwnd, hinst, ID_T5_TODO_SNOOZE, "⏰ 延后 10 分钟", x + 130, 294, 134, 30, st.font_ui));
-    c.push(create_button(st.hwnd, hinst, ID_T5_TODO_DEL, "删除选中", x + 276, 294, 98, 30, st.font_ui));
+    c.push(create_button(st.hwnd, hinst, ID_T6_TODO_DONE, "✓ 标记完成", x, 294, 118, 30, st.font_ui));
+    c.push(create_button(st.hwnd, hinst, ID_T6_TODO_SNOOZE, "延后 10 分钟", x + 130, 294, 126, 30, st.font_ui));
+    c.push(create_button(st.hwnd, hinst, ID_T6_TODO_DEL, "删除选中", x + 268, 294, 98, 30, st.font_ui));
 
     // Card 2: Add todo
     c.push(create_label(st.hwnd, hinst, "待办标题:", x, 386, 72, 22, st.font_ui));
-    c.push(create_edit(st.hwnd, hinst, ID_T5_TODO_TITLE, "", x + 76, 382, 492, 26, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T6_TODO_TITLE, "", x + 76, 382, 492, 26, st.font_ui));
 
     c.push(create_label(st.hwnd, hinst, "提醒时间:", x, 424, 72, 22, st.font_ui));
-    c.push(create_edit(st.hwnd, hinst, ID_T5_TODO_DUE, "18:00", x + 76, 420, 155, 26, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T6_TODO_DUE, "18:00", x + 76, 420, 155, 26, st.font_ui));
     c.push(create_label(st.hwnd, hinst, "(如 18:30 或 2026-12-31 09:00)", x + 240, 424, 240, 22, st.font_ui));
 
     c.push(create_label(st.hwnd, hinst, "优先级:", x, 462, 58, 22, st.font_ui));
-    let cb_pr = create_combo(st.hwnd, hinst, ID_T5_TODO_PRIO, x + 76, 458, 115, 100, st.font_ui);
+    let cb_pr = create_combo(st.hwnd, hinst, ID_T6_TODO_PRIO, x + 76, 458, 115, 100, st.font_ui);
     combo_add_items(cb_pr, &["普通", "高优先级", "低优先级"]);
     combo_set_sel(cb_pr, 0);
     c.push(cb_pr);
 
     c.push(create_label(st.hwnd, hinst, "重复周期:", x + 210, 462, 70, 22, st.font_ui));
-    let cb_rp = create_combo(st.hwnd, hinst, ID_T5_TODO_REPEAT, x + 284, 458, 130, 100, st.font_ui);
+    let cb_rp = create_combo(st.hwnd, hinst, ID_T6_TODO_REPEAT, x + 284, 458, 130, 100, st.font_ui);
     combo_add_items(cb_rp, &["不重复", "每天重复", "工作日重复"]);
     combo_set_sel(cb_rp, 0);
     c.push(cb_rp);
 
-    c.push(create_owner_button(st.hwnd, hinst, ID_T5_TODO_ADD, "＋ 添加待办提醒", x - 16, 536, 170, 36, st.font_bold));
+    c.push(create_owner_button(st.hwnd, hinst, ID_T6_TODO_ADD, "＋ 添加待办提醒", x - 16, 536, 170, 36, st.font_bold));
 
     refresh_todo_listbox(st);
 }
 
 unsafe fn switch_tab(st: &mut SettingsState, tab: usize) {
-    st.active_tab = tab.min(TAB_COUNT - 1);
+    let target = tab.min(TAB_COUNT - 1);
+    // Hide inactive tabs first, then show active tab (prevents momentary overlap).
     for (idx, ctrls) in st.tab_controls.iter().enumerate() {
-        let cmd = if idx == st.active_tab { SW_SHOW } else { SW_HIDE };
-        for &h in ctrls {
-            ShowWindow(h, cmd);
+        if idx != target {
+            for &h in ctrls {
+                ShowWindow(h, SW_HIDE);
+            }
         }
     }
-    if st.active_tab == 5 {
-        refresh_todo_listbox(st);
+    st.active_tab = target;
+    // Sync dynamic views when entering specific tabs.
+    match st.active_tab {
+        1 => {
+            refresh_module_listbox(st);
+            populate_selected_module_fields(st);
+        }
+        2 => {
+            if let Some(cb) = find_ctrl(st, 2, ID_T2_LRC_MODE) {
+                combo_set_sel(
+                    cb,
+                    match st.cfg.modules.lyrics.playback.display_mode {
+                        ModuleDisplayMode::AlwaysWhenActive => 0,
+                        ModuleDisplayMode::EventOnly => 1,
+                        ModuleDisplayMode::Carousel => 2,
+                    },
+                );
+            }
+        }
+        6 => refresh_todo_listbox(st),
+        _ => {}
     }
-    InvalidateRect(st.hwnd, ptr::null(), 1);
+    for &h in &st.tab_controls[st.active_tab] {
+        ShowWindow(h, SW_SHOW);
+    }
+    InvalidateRect(st.hwnd, ptr::null(), 0);
 }
 
 unsafe fn refresh_module_listbox(st: &mut SettingsState) {
@@ -904,7 +1067,7 @@ unsafe fn read_selected_module_fields_into_cfg(st: &mut SettingsState) {
 }
 
 unsafe fn refresh_todo_listbox(st: &mut SettingsState) {
-    let Some(lb) = find_ctrl(st, 5, ID_T5_TODO_LIST) else {
+    let Some(lb) = find_ctrl(st, 6, ID_T6_TODO_LIST) else {
         return;
     };
     SendMessageW(lb, LB_RESETCONTENT, 0, 0);
@@ -947,18 +1110,59 @@ fn nav_tab_hit_test(x: i32, y: i32, s: f32) -> Option<usize> {
     None
 }
 
-unsafe fn paint_fluent_chrome(st: &SettingsState, hdc: HDC) {
-    let mut rc = RECT {
+fn nav_pill_rect(idx: usize, s: f32) -> RECT {
+    let top = sc(84 + idx as i32 * 44 - 2, s);
+    RECT {
+        left: sc(8, s),
+        top,
+        right: sc(SIDEBAR_W_DIP - 6, s),
+        bottom: top + sc(42, s),
+    }
+}
+
+unsafe fn paint_double_buffered(st: &SettingsState, screen_dc: HDC, paint_rc: &RECT) {
+    let mut client = RECT {
         left: 0,
         top: 0,
         right: 0,
         bottom: 0,
     };
-    GetClientRect(st.hwnd, &mut rc);
+    GetClientRect(st.hwnd, &mut client);
+    let cw = (client.right - client.left).max(1);
+    let ch = (client.bottom - client.top).max(1);
+
+    let mem_dc = CreateCompatibleDC(screen_dc);
+    if mem_dc.is_null() {
+        paint_fluent_chrome(st, screen_dc, &client);
+        return;
+    }
+    let bmp = CreateCompatibleBitmap(screen_dc, cw, ch);
+    if bmp.is_null() {
+        DeleteDC(mem_dc);
+        paint_fluent_chrome(st, screen_dc, &client);
+        return;
+    }
+    let old = SelectObject(mem_dc, bmp);
+    paint_fluent_chrome(st, mem_dc, &client);
+
+    let bx = paint_rc.left.max(0);
+    let by = paint_rc.top.max(0);
+    let bw = (paint_rc.right - bx).max(0);
+    let bh = (paint_rc.bottom - by).max(0);
+    if bw > 0 && bh > 0 {
+        BitBlt(screen_dc, bx, by, bw, bh, mem_dc, bx, by, SRCCOPY);
+    }
+
+    SelectObject(mem_dc, old);
+    DeleteObject(bmp);
+    DeleteDC(mem_dc);
+}
+
+unsafe fn paint_fluent_chrome(st: &SettingsState, hdc: HDC, rc: &RECT) {
     let s = st.dpi_scale;
 
     // Base fills
-    FillRect(hdc, &rc, st.canvas_brush);
+    FillRect(hdc, rc, st.canvas_brush);
     let side_br = CreateSolidBrush(SIDEBAR_BGR);
     let side_rc = RECT {
         left: 0,
@@ -1019,7 +1223,7 @@ unsafe fn paint_fluent_chrome(st: &SettingsState, hdc: HDC) {
         "RustTaskbar",
         18.0 * s,
         18.0 * s,
-        160.0 * s,
+        164.0 * s,
         24.0 * s,
         f_brand,
         fmt_near,
@@ -1027,17 +1231,17 @@ unsafe fn paint_fluent_chrome(st: &SettingsState, hdc: HDC) {
     );
     gp_draw_text(
         g,
-        "v0.2.0 · 任务栏信息条",
+        "v0.2.1 · 任务栏信息条",
         18.0 * s,
         44.0 * s,
-        160.0 * s,
+        164.0 * s,
         18.0 * s,
         f_sub,
         fmt_near,
         argb(255, 100, 116, 139),
     );
 
-    // Navigation rail items
+    // Navigation rail items (7 tabs)
     for i in 0..TAB_COUNT {
         let active = i == st.active_tab;
         let hovered = st.hover_tab == Some(i);
@@ -1067,7 +1271,13 @@ unsafe fn paint_fluent_chrome(st: &SettingsState, hdc: HDC) {
         }
 
         if active {
-            let ind = create_rounded_rect_path(x + 2.0 * s, y + 8.0 * s, 3.5 * s, h - 16.0 * s, 2.0 * s);
+            let ind = create_rounded_rect_path(
+                x + 2.0 * s,
+                y + 8.0 * s,
+                3.5 * s,
+                h - 16.0 * s,
+                2.0 * s,
+            );
             let mut br: *mut GpSolidFill = ptr::null_mut();
             GdipCreateSolidFill(argb(255, 37, 99, 235), &mut br);
             if !ind.is_null() && !br.is_null() {
@@ -1117,7 +1327,7 @@ unsafe fn paint_fluent_chrome(st: &SettingsState, hdc: HDC) {
         TAB_SUBTITLES[st.active_tab],
         cx,
         46.0 * s,
-        620.0 * s,
+        625.0 * s,
         20.0 * s,
         f_sub,
         fmt_near,
@@ -1180,7 +1390,6 @@ unsafe fn paint_fluent_chrome(st: &SettingsState, hdc: HDC) {
         }
     }
 
-    // Cleanup GDI+ resources
     for f in [f_brand, f_sub, f_nav, f_nav_b, f_title, f_card] {
         if !f.is_null() {
             GdipDeleteFont(f);
@@ -1203,10 +1412,9 @@ unsafe fn draw_owner_button(st: &SettingsState, dis: &DRAWITEMSTRUCT) {
     let h = (rc.bottom - rc.top) as f32;
     let pressed = (dis.itemState & 0x0001) != 0;
 
-    // Paint background canvas/card under button corners first
     let bg_br = if matches!(
         id,
-        ID_T2_STK_UP_COLOR | ID_T2_STK_DOWN_COLOR | ID_T2_STK_FLAT_COLOR | ID_T2_STK_NAME_COLOR
+        ID_T3_STK_UP_COLOR | ID_T3_STK_DOWN_COLOR | ID_T3_STK_FLAT_COLOR | ID_T3_STK_NAME_COLOR
     ) {
         st.card_brush
     } else {
@@ -1230,10 +1438,10 @@ unsafe fn draw_owner_button(st: &SettingsState, dis: &DRAWITEMSTRUCT) {
     }
 
     let swatch_hex = match id {
-        ID_T2_STK_UP_COLOR => Some(("上涨", st.cfg.modules.stock.up_color.as_str(), (217, 45, 32))),
-        ID_T2_STK_DOWN_COLOR => Some(("下跌", st.cfg.modules.stock.down_color.as_str(), (4, 120, 87))),
-        ID_T2_STK_FLAT_COLOR => Some(("平盘", st.cfg.modules.stock.flat_color.as_str(), (71, 85, 105))),
-        ID_T2_STK_NAME_COLOR => Some(("名称", st.cfg.modules.stock.name_color.as_str(), (17, 24, 39))),
+        ID_T3_STK_UP_COLOR => Some(("上涨", st.cfg.modules.stock.up_color.as_str(), (217, 45, 32))),
+        ID_T3_STK_DOWN_COLOR => Some(("下跌", st.cfg.modules.stock.down_color.as_str(), (4, 120, 87))),
+        ID_T3_STK_FLAT_COLOR => Some(("平盘", st.cfg.modules.stock.flat_color.as_str(), (71, 85, 105))),
+        ID_T3_STK_NAME_COLOR => Some(("名称", st.cfg.modules.stock.name_color.as_str(), (17, 24, 39))),
         _ => None,
     };
 
@@ -1267,7 +1475,6 @@ unsafe fn draw_owner_button(st: &SettingsState, dis: &DRAWITEMSTRUCT) {
             GdipDeletePath(p);
         }
 
-        // Color swatch pill on left
         let sw = 18.0 * s;
         let sp = create_rounded_rect_path(8.0 * s, (h - sw) * 0.5, sw, sw, 5.0 * s);
         let mut sbr: *mut GpSolidFill = ptr::null_mut();
@@ -1325,11 +1532,12 @@ unsafe fn draw_owner_button(st: &SettingsState, dis: &DRAWITEMSTRUCT) {
 
         let caption = match id {
             ID_T0_APPLY => "保存并立即应用".to_string(),
-            ID_T1_APPLY => "保存并应用优先级与滚动配置".to_string(),
-            ID_T2_APPLY => "保存并应用股票与歌词设置".to_string(),
-            ID_T3_APPLY => "保存并应用 AI 设置".to_string(),
-            ID_T4_APPLY => "保存微信设置".to_string(),
-            ID_T5_TODO_ADD => "＋ 添加待办提醒".to_string(),
+            ID_T1_APPLY => "保存并应用模块优先级设置".to_string(),
+            ID_T2_APPLY => "保存并应用歌词设置".to_string(),
+            ID_T3_APPLY => "保存并应用股票设置".to_string(),
+            ID_T4_APPLY => "保存并应用 AI 设置".to_string(),
+            ID_T5_APPLY => "保存微信设置".to_string(),
+            ID_T6_TODO_ADD => "＋ 添加待办提醒".to_string(),
             _ => {
                 let mut buf = [0u16; 128];
                 let len = GetWindowTextW(dis.hwndItem, buf.as_mut_ptr(), buf.len() as i32);
@@ -1384,23 +1592,44 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
-            paint_fluent_chrome(st, hdc);
+            paint_double_buffered(st, hdc, &ps.rcPaint);
             EndPaint(hwnd, &ps);
             0
         }
         WM_MOUSEMOVE => {
+            if !st.tracking_mouse {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                TrackMouseEvent(&mut tme);
+                st.tracking_mouse = true;
+            }
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
             let hit = nav_tab_hit_test(x, y, st.dpi_scale);
             if hit != st.hover_tab {
+                let prev = st.hover_tab;
                 st.hover_tab = hit;
-                let side_rc = RECT {
-                    left: 0,
-                    top: sc(78, st.dpi_scale),
-                    right: sc(SIDEBAR_W_DIP, st.dpi_scale),
-                    bottom: sc(380, st.dpi_scale),
-                };
-                InvalidateRect(hwnd, &side_rc, 0);
+                // Only invalidate the exact nav pills that changed (zero flicker on right pane).
+                if let Some(p) = prev {
+                    let rc = nav_pill_rect(p, st.dpi_scale);
+                    InvalidateRect(hwnd, &rc, 0);
+                }
+                if let Some(n) = hit {
+                    let rc = nav_pill_rect(n, st.dpi_scale);
+                    InvalidateRect(hwnd, &rc, 0);
+                }
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            st.tracking_mouse = false;
+            if let Some(prev) = st.hover_tab.take() {
+                let rc = nav_pill_rect(prev, st.dpi_scale);
+                InvalidateRect(hwnd, &rc, 0);
             }
             0
         }
@@ -1421,7 +1650,7 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
             let hdc = wparam as HDC;
-            SetBkMode(hdc, TRANSPARENT as i32);
+            SetBkMode(hdc, OPAQUE as i32);
             SetBkColor(hdc, CARD_BGR as COLORREF);
             SetTextColor(hdc, TEXT_BGR as COLORREF);
             st.card_brush as isize
@@ -1515,7 +1744,7 @@ unsafe fn handle_command(st: &mut SettingsState, id: usize, code: u16) {
                         (st.on_apply)(new_cfg);
                         refresh_module_listbox(st);
                         populate_selected_module_fields(st);
-                        InvalidateRect(st.hwnd, ptr::null(), 1);
+                        InvalidateRect(st.hwnd, ptr::null(), 0);
                         show_info(st.hwnd, "配置已导入并立即生效！");
                     }
                     Err(e) => show_info(st.hwnd, &e),
@@ -1561,69 +1790,7 @@ unsafe fn handle_command(st: &mut SettingsState, id: usize, code: u16) {
             st.cfg.sanitize();
             refresh_module_listbox(st);
             (st.on_apply)(st.cfg.clone());
-            show_info(st.hwnd, "模块优先级、展示策略与滚动配置已应用！");
-        }
-        ID_T2_STK_UP_COLOR => {
-            let init = parse_hex_rgb(&st.cfg.modules.stock.up_color, (217, 45, 32));
-            if let Some((r, g, b)) = pick_rgb_color(st.hwnd, init) {
-                st.cfg.modules.stock.up_color = format_hex_rgb(r, g, b);
-                repaint_ctrl(st, 2, ID_T2_STK_UP_COLOR);
-                (st.on_apply)(st.cfg.clone());
-            }
-        }
-        ID_T2_STK_DOWN_COLOR => {
-            let init = parse_hex_rgb(&st.cfg.modules.stock.down_color, (4, 120, 87));
-            if let Some((r, g, b)) = pick_rgb_color(st.hwnd, init) {
-                st.cfg.modules.stock.down_color = format_hex_rgb(r, g, b);
-                repaint_ctrl(st, 2, ID_T2_STK_DOWN_COLOR);
-                (st.on_apply)(st.cfg.clone());
-            }
-        }
-        ID_T2_STK_FLAT_COLOR => {
-            let init = parse_hex_rgb(&st.cfg.modules.stock.flat_color, (71, 85, 105));
-            if let Some((r, g, b)) = pick_rgb_color(st.hwnd, init) {
-                st.cfg.modules.stock.flat_color = format_hex_rgb(r, g, b);
-                repaint_ctrl(st, 2, ID_T2_STK_FLAT_COLOR);
-                (st.on_apply)(st.cfg.clone());
-            }
-        }
-        ID_T2_STK_NAME_COLOR => {
-            let init = parse_hex_rgb(&st.cfg.modules.stock.name_color, (17, 24, 39));
-            if let Some((r, g, b)) = pick_rgb_color(st.hwnd, init) {
-                st.cfg.modules.stock.name_color = format_hex_rgb(r, g, b);
-                repaint_ctrl(st, 2, ID_T2_STK_NAME_COLOR);
-                (st.on_apply)(st.cfg.clone());
-            }
-        }
-        ID_T2_STK_PRESET_LIGHT => {
-            st.cfg.modules.stock.up_color = "#C81E1E".to_string();
-            st.cfg.modules.stock.down_color = "#047857".to_string();
-            st.cfg.modules.stock.flat_color = "#334155".to_string();
-            st.cfg.modules.stock.name_color = "#0F172A".to_string();
-            for cid in [
-                ID_T2_STK_UP_COLOR,
-                ID_T2_STK_DOWN_COLOR,
-                ID_T2_STK_FLAT_COLOR,
-                ID_T2_STK_NAME_COLOR,
-            ] {
-                repaint_ctrl(st, 2, cid);
-            }
-            (st.on_apply)(st.cfg.clone());
-        }
-        ID_T2_STK_PRESET_DARK => {
-            st.cfg.modules.stock.up_color = "#FF6B6B".to_string();
-            st.cfg.modules.stock.down_color = "#34D399".to_string();
-            st.cfg.modules.stock.flat_color = "#CBD5E1".to_string();
-            st.cfg.modules.stock.name_color = "#F8FAFC".to_string();
-            for cid in [
-                ID_T2_STK_UP_COLOR,
-                ID_T2_STK_DOWN_COLOR,
-                ID_T2_STK_FLAT_COLOR,
-                ID_T2_STK_NAME_COLOR,
-            ] {
-                repaint_ctrl(st, 2, cid);
-            }
-            (st.on_apply)(st.cfg.clone());
+            show_info(st.hwnd, "全部模块优先级、展示策略与滚动配置已保存！");
         }
         ID_T2_LRC_CLEAR_CACHE => {
             let cache_dir = st.data_dir.join("lyrics_cache");
@@ -1635,25 +1802,102 @@ unsafe fn handle_command(st: &mut SettingsState, id: usize, code: u16) {
             show_info(st.hwnd, "已清空本地歌词缓存。");
         }
         ID_T2_APPLY => {
+            let mode = match find_ctrl(st, 2, ID_T2_LRC_MODE)
+                .map(|h| combo_get_sel(h))
+                .unwrap_or(0)
+            {
+                1 => ModuleDisplayMode::EventOnly,
+                2 => ModuleDisplayMode::Carousel,
+                _ => ModuleDisplayMode::AlwaysWhenActive,
+            };
+            st.cfg.modules.lyrics.playback.display_mode = mode;
+            st.cfg.modules.lyrics.playback.include_in_carousel =
+                mode == ModuleDisplayMode::Carousel;
             st.cfg.modules.lyrics.show_translation = get_checked(st, 2, ID_T2_LRC_TRANS);
             st.cfg.modules.lyrics.prefer_netease_only = get_checked(st, 2, ID_T2_LRC_NETEASE_ONLY);
             st.cfg.modules.lyrics.lyric_offset_ms = get_edit_i32(st, 2, ID_T2_LRC_OFFSET, 0) as i64;
-
-            let sym_raw = get_edit_string(st, 2, ID_T2_STK_SYMBOLS);
+            st.cfg.sanitize();
+            (st.on_apply)(st.cfg.clone());
+            show_info(st.hwnd, "网易云歌词设置已保存并立即应用！");
+        }
+        ID_T3_STK_UP_COLOR => {
+            let init = parse_hex_rgb(&st.cfg.modules.stock.up_color, (217, 45, 32));
+            if let Some((r, g, b)) = pick_rgb_color(st.hwnd, init) {
+                st.cfg.modules.stock.up_color = format_hex_rgb(r, g, b);
+                repaint_ctrl(st, 3, ID_T3_STK_UP_COLOR);
+                (st.on_apply)(st.cfg.clone());
+            }
+        }
+        ID_T3_STK_DOWN_COLOR => {
+            let init = parse_hex_rgb(&st.cfg.modules.stock.down_color, (4, 120, 87));
+            if let Some((r, g, b)) = pick_rgb_color(st.hwnd, init) {
+                st.cfg.modules.stock.down_color = format_hex_rgb(r, g, b);
+                repaint_ctrl(st, 3, ID_T3_STK_DOWN_COLOR);
+                (st.on_apply)(st.cfg.clone());
+            }
+        }
+        ID_T3_STK_FLAT_COLOR => {
+            let init = parse_hex_rgb(&st.cfg.modules.stock.flat_color, (71, 85, 105));
+            if let Some((r, g, b)) = pick_rgb_color(st.hwnd, init) {
+                st.cfg.modules.stock.flat_color = format_hex_rgb(r, g, b);
+                repaint_ctrl(st, 3, ID_T3_STK_FLAT_COLOR);
+                (st.on_apply)(st.cfg.clone());
+            }
+        }
+        ID_T3_STK_NAME_COLOR => {
+            let init = parse_hex_rgb(&st.cfg.modules.stock.name_color, (17, 24, 39));
+            if let Some((r, g, b)) = pick_rgb_color(st.hwnd, init) {
+                st.cfg.modules.stock.name_color = format_hex_rgb(r, g, b);
+                repaint_ctrl(st, 3, ID_T3_STK_NAME_COLOR);
+                (st.on_apply)(st.cfg.clone());
+            }
+        }
+        ID_T3_STK_PRESET_LIGHT => {
+            st.cfg.modules.stock.up_color = "#C81E1E".to_string();
+            st.cfg.modules.stock.down_color = "#047857".to_string();
+            st.cfg.modules.stock.flat_color = "#334155".to_string();
+            st.cfg.modules.stock.name_color = "#0F172A".to_string();
+            for cid in [
+                ID_T3_STK_UP_COLOR,
+                ID_T3_STK_DOWN_COLOR,
+                ID_T3_STK_FLAT_COLOR,
+                ID_T3_STK_NAME_COLOR,
+            ] {
+                repaint_ctrl(st, 3, cid);
+            }
+            (st.on_apply)(st.cfg.clone());
+        }
+        ID_T3_STK_PRESET_DARK => {
+            st.cfg.modules.stock.up_color = "#FF6B6B".to_string();
+            st.cfg.modules.stock.down_color = "#34D399".to_string();
+            st.cfg.modules.stock.flat_color = "#CBD5E1".to_string();
+            st.cfg.modules.stock.name_color = "#F8FAFC".to_string();
+            for cid in [
+                ID_T3_STK_UP_COLOR,
+                ID_T3_STK_DOWN_COLOR,
+                ID_T3_STK_FLAT_COLOR,
+                ID_T3_STK_NAME_COLOR,
+            ] {
+                repaint_ctrl(st, 3, cid);
+            }
+            (st.on_apply)(st.cfg.clone());
+        }
+        ID_T3_APPLY => {
+            let sym_raw = get_edit_string(st, 3, ID_T3_STK_SYMBOLS);
             st.cfg.modules.stock.symbols = sym_raw
                 .split([',', '，', ';', ' '])
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
 
-            let alert_raw = get_edit_string(st, 2, ID_T2_STK_ALERT_SYMS);
+            let alert_raw = get_edit_string(st, 3, ID_T3_STK_ALERT_SYMS);
             st.cfg.modules.stock.alert_symbols = alert_raw
                 .split([',', '，', ';', ' '])
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
 
-            let alias_raw = get_edit_string(st, 2, ID_T2_STK_ALIASES);
+            let alias_raw = get_edit_string(st, 3, ID_T3_STK_ALIASES);
             let mut map = BTreeMap::new();
             for pair in alias_raw.split([',', '，', ';']) {
                 if let Some((k, v)) = pair.split_once('=') {
@@ -1665,13 +1909,15 @@ unsafe fn handle_command(st: &mut SettingsState, id: usize, code: u16) {
                 }
             }
             st.cfg.modules.stock.aliases = map;
-            st.cfg.modules.stock.periodic_interval_secs = get_edit_u32(st, 2, ID_T2_STK_PERIODIC, 180);
-            st.cfg.modules.stock.alert_abs_pct = get_edit_f64(st, 2, ID_T2_STK_ABS_PCT, 2.0);
-            st.cfg.modules.stock.alert_delta_pct = get_edit_f64(st, 2, ID_T2_STK_DELTA_PCT, 0.5);
-            st.cfg.modules.stock.refresh_secs = get_edit_u32(st, 2, ID_T2_STK_REFRESH, 10);
-            st.cfg.modules.stock.font_family = get_edit_string(st, 2, ID_T2_STK_FONT_FAM).trim().to_string();
-            st.cfg.modules.stock.font_size = get_edit_f32(st, 2, ID_T2_STK_FONT_SIZE, 0.0);
-            st.cfg.modules.stock.color_scheme = match find_ctrl(st, 2, ID_T2_STK_SCHEME)
+            st.cfg.modules.stock.periodic_interval_secs =
+                get_edit_u32(st, 3, ID_T3_STK_PERIODIC, 180);
+            st.cfg.modules.stock.alert_abs_pct = get_edit_f64(st, 3, ID_T3_STK_ABS_PCT, 2.0);
+            st.cfg.modules.stock.alert_delta_pct = get_edit_f64(st, 3, ID_T3_STK_DELTA_PCT, 0.5);
+            st.cfg.modules.stock.refresh_secs = get_edit_u32(st, 3, ID_T3_STK_REFRESH, 10);
+            st.cfg.modules.stock.font_family =
+                get_edit_string(st, 3, ID_T3_STK_FONT_FAM).trim().to_string();
+            st.cfg.modules.stock.font_size = get_edit_f32(st, 3, ID_T3_STK_FONT_SIZE, 0.0);
+            st.cfg.modules.stock.color_scheme = match find_ctrl(st, 3, ID_T3_STK_SCHEME)
                 .map(|h| combo_get_sel(h))
                 .unwrap_or(0)
             {
@@ -1680,32 +1926,35 @@ unsafe fn handle_command(st: &mut SettingsState, id: usize, code: u16) {
             };
             st.cfg.sanitize();
             (st.on_apply)(st.cfg.clone());
-            show_info(st.hwnd, "股票预警、字体配色与歌词设置已保存！");
+            show_info(st.hwnd, "股票行情、预警与独立字体配色已保存！");
         }
-        ID_T3_APPLY => {
-            st.cfg.modules.ai_tasks.watch_antigravity = get_checked(st, 3, ID_T3_AI_AGY);
-            st.cfg.modules.ai_tasks.watch_cursor = get_checked(st, 3, ID_T3_AI_CURSOR);
-            st.cfg.modules.ai_tasks.watch_qoder = get_checked(st, 3, ID_T3_AI_QODER);
-            st.cfg.modules.ai_tasks.watch_deepseek_harness = get_checked(st, 3, ID_T3_AI_DSH);
-            st.cfg.modules.ai_tasks.show_thinking = get_checked(st, 3, ID_T3_AI_THINKING);
-            st.cfg.modules.ai_tasks.show_quota = get_checked(st, 3, ID_T3_AI_QUOTA);
-            st.cfg.modules.ai_tasks.show_idle_tools = get_checked(st, 3, ID_T3_AI_IDLE);
-            st.cfg.modules.ai_tasks.active_window_secs = get_edit_u32(st, 3, ID_T3_AI_WINDOW, 90) as u64;
-            st.cfg.local_api.enabled = get_checked(st, 3, ID_T3_API_EN);
-            st.cfg.local_api.port = get_edit_u32(st, 3, ID_T3_API_PORT, 17329).clamp(1024, 65535) as u16;
-            st.cfg.local_api.auth_token = get_edit_string(st, 3, ID_T3_API_TOKEN).trim().to_string();
+        ID_T4_APPLY => {
+            st.cfg.modules.ai_tasks.watch_antigravity = get_checked(st, 4, ID_T4_AI_AGY);
+            st.cfg.modules.ai_tasks.watch_cursor = get_checked(st, 4, ID_T4_AI_CURSOR);
+            st.cfg.modules.ai_tasks.watch_qoder = get_checked(st, 4, ID_T4_AI_QODER);
+            st.cfg.modules.ai_tasks.watch_deepseek_harness = get_checked(st, 4, ID_T4_AI_DSH);
+            st.cfg.modules.ai_tasks.show_thinking = get_checked(st, 4, ID_T4_AI_THINKING);
+            st.cfg.modules.ai_tasks.show_quota = get_checked(st, 4, ID_T4_AI_QUOTA);
+            st.cfg.modules.ai_tasks.show_idle_tools = get_checked(st, 4, ID_T4_AI_IDLE);
+            st.cfg.modules.ai_tasks.active_window_secs =
+                get_edit_u32(st, 4, ID_T4_AI_WINDOW, 15) as u64;
+            st.cfg.local_api.enabled = get_checked(st, 4, ID_T4_API_EN);
+            st.cfg.local_api.port =
+                get_edit_u32(st, 4, ID_T4_API_PORT, 17329).clamp(1024, 65535) as u16;
+            st.cfg.local_api.auth_token =
+                get_edit_string(st, 4, ID_T4_API_TOKEN).trim().to_string();
             st.cfg.sanitize();
             (st.on_apply)(st.cfg.clone());
             show_info(st.hwnd, "AI 监控设置已保存（修改端口需重启软件生效）。");
         }
-        ID_T3_TEST_AI => {
+        ID_T4_TEST_AI => {
             st.runtime.ai_hooks.upsert(
                 AiHookPayload {
                     tool: "antigravity".into(),
                     session_id: "demo".into(),
-                    task: "设置中心美化".into(),
+                    task: "设置中心重构".into(),
                     step: "编译验证".into(),
-                    thinking: "优化高对比配色与优先级调度".into(),
+                    thinking: "校验7页签布局与双缓冲渲染".into(),
                     quota: "额度 86%".into(),
                     status: "thinking".into(),
                     progress: Some(75),
@@ -1715,8 +1964,8 @@ unsafe fn handle_command(st: &mut SettingsState, id: usize, code: u16) {
             );
             (st.on_apply)(st.cfg.clone());
         }
-        ID_T4_APPLY => {
-            st.cfg.modules.wechat.privacy_mode = match find_ctrl(st, 4, ID_T4_WX_PRIVACY)
+        ID_T5_APPLY => {
+            st.cfg.modules.wechat.privacy_mode = match find_ctrl(st, 5, ID_T5_WX_PRIVACY)
                 .map(|h| combo_get_sel(h))
                 .unwrap_or(0)
             {
@@ -1724,13 +1973,14 @@ unsafe fn handle_command(st: &mut SettingsState, id: usize, code: u16) {
                 2 => PrivacyMode::CountOnly,
                 _ => PrivacyMode::Full,
             };
-            st.cfg.modules.wechat.max_preview_chars = get_edit_u32(st, 4, ID_T4_WX_MAXCHARS, 36) as usize;
-            st.cfg.modules.wechat.auto_expire_mins = get_edit_u32(st, 4, ID_T4_WX_EXPIRE, 30);
+            st.cfg.modules.wechat.max_preview_chars =
+                get_edit_u32(st, 5, ID_T5_WX_MAXCHARS, 36) as usize;
+            st.cfg.modules.wechat.auto_expire_mins = get_edit_u32(st, 5, ID_T5_WX_EXPIRE, 30);
             st.cfg.sanitize();
             (st.on_apply)(st.cfg.clone());
             show_info(st.hwnd, "微信通知与隐私设置已保存！");
         }
-        ID_T4_WX_TEST => {
+        ID_T5_WX_TEST => {
             st.runtime.wechat_store.push_external(
                 "产品群".to_string(),
                 "收到一条测试微信通知，展示完毕后将自动隐藏".to_string(),
@@ -1738,27 +1988,28 @@ unsafe fn handle_command(st: &mut SettingsState, id: usize, code: u16) {
             );
             (st.on_apply)(st.cfg.clone());
         }
-        ID_T4_WX_CLEAR => {
+        ID_T5_WX_CLEAR => {
             st.runtime.wechat_store.mark_all_read(&st.runtime.hub);
             (st.on_apply)(st.cfg.clone());
         }
-        ID_T5_TODO_APPLY | ID_T5_TODO_SOUND => {
-            st.cfg.modules.todo.play_sound_on_due = get_checked(st, 5, ID_T5_TODO_SOUND);
-            st.cfg.modules.todo.remind_before_mins = get_edit_u32(st, 5, ID_T5_TODO_REMIND_MINS, 5);
+        ID_T6_TODO_APPLY | ID_T6_TODO_SOUND => {
+            st.cfg.modules.todo.play_sound_on_due = get_checked(st, 6, ID_T6_TODO_SOUND);
+            st.cfg.modules.todo.remind_before_mins =
+                get_edit_u32(st, 6, ID_T6_TODO_REMIND_MINS, 5);
             st.cfg.sanitize();
             (st.on_apply)(st.cfg.clone());
-            if id == ID_T5_TODO_APPLY {
+            if id == ID_T6_TODO_APPLY {
                 show_info(st.hwnd, "待办提醒策略已保存！");
             }
         }
-        ID_T5_TODO_ADD => {
-            let title = get_edit_string(st, 5, ID_T5_TODO_TITLE);
+        ID_T6_TODO_ADD => {
+            let title = get_edit_string(st, 6, ID_T6_TODO_TITLE);
             if title.trim().is_empty() {
                 show_info(st.hwnd, "请输入待办标题。");
                 return;
             }
-            let due_at = get_edit_string(st, 5, ID_T5_TODO_DUE);
-            let priority = match find_ctrl(st, 5, ID_T5_TODO_PRIO)
+            let due_at = get_edit_string(st, 6, ID_T6_TODO_DUE);
+            let priority = match find_ctrl(st, 6, ID_T6_TODO_PRIO)
                 .map(|h| combo_get_sel(h))
                 .unwrap_or(0)
             {
@@ -1766,7 +2017,7 @@ unsafe fn handle_command(st: &mut SettingsState, id: usize, code: u16) {
                 2 => TodoPriority::Low,
                 _ => TodoPriority::Normal,
             };
-            let repeat = match find_ctrl(st, 5, ID_T5_TODO_REPEAT)
+            let repeat = match find_ctrl(st, 6, ID_T6_TODO_REPEAT)
                 .map(|h| combo_get_sel(h))
                 .unwrap_or(0)
             {
@@ -1783,18 +2034,18 @@ unsafe fn handle_command(st: &mut SettingsState, id: usize, code: u16) {
                 },
                 &st.runtime.hub,
             );
-            set_edit_text(st, 5, ID_T5_TODO_TITLE, "");
+            set_edit_text(st, 6, ID_T6_TODO_TITLE, "");
             refresh_todo_listbox(st);
             (st.on_apply)(st.cfg.clone());
         }
-        ID_T5_TODO_DONE | ID_T5_TODO_SNOOZE | ID_T5_TODO_DEL => {
-            if let Some(lb) = find_ctrl(st, 5, ID_T5_TODO_LIST) {
+        ID_T6_TODO_DONE | ID_T6_TODO_SNOOZE | ID_T6_TODO_DEL => {
+            if let Some(lb) = find_ctrl(st, 6, ID_T6_TODO_LIST) {
                 let idx = SendMessageW(lb, LB_GETCURSEL, 0, 0) as isize;
                 if idx >= 0 && (idx as usize) < st.todo_ids.len() {
                     let tid = st.todo_ids[idx as usize].clone();
-                    if id == ID_T5_TODO_DONE {
+                    if id == ID_T6_TODO_DONE {
                         st.runtime.todo_store.complete_todo(&tid, &st.runtime.hub);
-                    } else if id == ID_T5_TODO_SNOOZE {
+                    } else if id == ID_T6_TODO_SNOOZE {
                         st.runtime.todo_store.snooze_todo(&tid, 10, &st.runtime.hub);
                     } else {
                         st.runtime.todo_store.delete_todo(&tid, &st.runtime.hub);
@@ -1810,7 +2061,7 @@ unsafe fn handle_command(st: &mut SettingsState, id: usize, code: u16) {
 
 unsafe fn repaint_ctrl(st: &SettingsState, tab: usize, id: usize) {
     if let Some(h) = find_ctrl(st, tab, id) {
-        InvalidateRect(h, ptr::null(), 1);
+        InvalidateRect(h, ptr::null(), 0);
     }
 }
 
@@ -1887,7 +2138,7 @@ unsafe fn create_label(
         0,
         to_wide("STATIC").as_ptr(),
         to_wide(text).as_ptr(),
-        WS_CHILD | WS_VISIBLE,
+        WS_CHILD,
         sc(x, s),
         sc(y, s),
         sc(w, s),
@@ -1897,7 +2148,7 @@ unsafe fn create_label(
         hinst,
         ptr::null(),
     );
-    SendMessageW(hw, WM_SETFONT, font as WPARAM, 1);
+    SendMessageW(hw, WM_SETFONT, font as WPARAM, 0);
     hw
 }
 
@@ -1918,7 +2169,7 @@ unsafe fn create_button(
         0,
         to_wide("BUTTON").as_ptr(),
         to_wide(text).as_ptr(),
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
+        WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON as u32,
         sc(x, s),
         sc(y, s),
         sc(w, s),
@@ -1928,7 +2179,7 @@ unsafe fn create_button(
         hinst,
         ptr::null(),
     );
-    SendMessageW(hw, WM_SETFONT, font as WPARAM, 1);
+    SendMessageW(hw, WM_SETFONT, font as WPARAM, 0);
     hw
 }
 
@@ -1949,7 +2200,7 @@ unsafe fn create_owner_button(
         0,
         to_wide("BUTTON").as_ptr(),
         to_wide(text).as_ptr(),
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
+        WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32,
         sc(x, s),
         sc(y, s),
         sc(w, s),
@@ -1959,7 +2210,7 @@ unsafe fn create_owner_button(
         hinst,
         ptr::null(),
     );
-    SendMessageW(hw, WM_SETFONT, font as WPARAM, 1);
+    SendMessageW(hw, WM_SETFONT, font as WPARAM, 0);
     hw
 }
 
@@ -1981,7 +2232,7 @@ unsafe fn create_checkbox(
         0,
         to_wide("BUTTON").as_ptr(),
         to_wide(text).as_ptr(),
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+        WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
         sc(x, s),
         sc(y, s),
         sc(w, s),
@@ -1991,7 +2242,7 @@ unsafe fn create_checkbox(
         hinst,
         ptr::null(),
     );
-    SendMessageW(hw, WM_SETFONT, font as WPARAM, 1);
+    SendMessageW(hw, WM_SETFONT, font as WPARAM, 0);
     SendMessageW(hw, BM_SETCHECK, if checked { 1 } else { 0 }, 0);
     hw
 }
@@ -2013,7 +2264,7 @@ unsafe fn create_edit(
         WS_EX_CLIENTEDGE,
         to_wide("EDIT").as_ptr(),
         to_wide(text).as_ptr(),
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+        WS_CHILD | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
         sc(x, s),
         sc(y, s),
         sc(w, s),
@@ -2023,7 +2274,7 @@ unsafe fn create_edit(
         hinst,
         ptr::null(),
     );
-    SendMessageW(hw, WM_SETFONT, font as WPARAM, 1);
+    SendMessageW(hw, WM_SETFONT, font as WPARAM, 0);
     hw
 }
 
@@ -2043,7 +2294,7 @@ unsafe fn create_combo(
         0,
         to_wide("COMBOBOX").as_ptr(),
         ptr::null(),
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST as u32,
+        WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST as u32,
         sc(x, s),
         sc(y, s),
         sc(w, s),
@@ -2053,7 +2304,7 @@ unsafe fn create_combo(
         hinst,
         ptr::null(),
     );
-    SendMessageW(hw, WM_SETFONT, font as WPARAM, 1);
+    SendMessageW(hw, WM_SETFONT, font as WPARAM, 0);
     hw
 }
 

@@ -11,7 +11,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AiHookPayload {
@@ -211,6 +211,38 @@ pub fn normalize_tool_meta(tool: &str) -> (String, u32, String) {
     }
 }
 
+/// Tracks per-tool file-change baselines so merely having an IDE open idle never triggers
+/// a false-positive "AI running" banner. Only genuine file writes AFTER startup activate a tool.
+#[derive(Default)]
+struct ActivityTracker {
+    entries: HashMap<&'static str, (u64, Option<Instant>)>,
+}
+
+impl ActivityTracker {
+    fn observe(&mut self, tool_key: &'static str, sig: u64, active_window_secs: u64) -> bool {
+        if sig == 0 {
+            return false;
+        }
+        let now = Instant::now();
+        match self.entries.get_mut(tool_key) {
+            None => {
+                // Seed initial baseline on startup without falsely reporting active work
+                self.entries.insert(tool_key, (sig, None));
+                false
+            }
+            Some((prev_sig, last_change)) => {
+                if *prev_sig != sig {
+                    *prev_sig = sig;
+                    *last_change = Some(now);
+                    true
+                } else {
+                    last_change.is_some_and(|t| t.elapsed() <= Duration::from_secs(active_window_secs))
+                }
+            }
+        }
+    }
+}
+
 pub fn spawn_ai_collector(
     cfg: Arc<RwLock<AppConfig>>,
     hub: Arc<StateHub>,
@@ -220,6 +252,7 @@ pub fn spawn_ai_collector(
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut last_sig = String::new();
+        let mut tracker = ActivityTracker::default();
         while !stop.load(Ordering::Relaxed) {
             let ai_cfg = cfg
                 .read()
@@ -235,24 +268,25 @@ pub fn spawn_ai_collector(
             let windows = enumerate_titled_windows();
             let mut merged: Vec<AiTaskEntry> = hooks.active_entries();
             let hooked_tools: Vec<String> = merged.iter().map(|e| e.tool_label.clone()).collect();
+            let win_secs = ai_cfg.active_window_secs.clamp(5, 180);
 
             if ai_cfg.watch_antigravity && !hooked_tools.iter().any(|t| t == "Antigravity") {
-                if let Some(e) = detect_antigravity(&windows, ai_cfg.active_window_secs, ai_cfg.show_idle_tools) {
+                if let Some(e) = detect_antigravity(&windows, &mut tracker, win_secs, ai_cfg.show_idle_tools) {
                     merged.push(e);
                 }
             }
             if ai_cfg.watch_deepseek_harness && !hooked_tools.iter().any(|t| t == "DeepSeek") {
-                if let Some(e) = detect_deepseek_harness(&windows, ai_cfg.active_window_secs, ai_cfg.show_idle_tools) {
+                if let Some(e) = detect_deepseek_harness(&windows, &mut tracker, win_secs, ai_cfg.show_idle_tools) {
                     merged.push(e);
                 }
             }
             if ai_cfg.watch_qoder && !hooked_tools.iter().any(|t| t == "Qoder") {
-                if let Some(e) = detect_qoder(&windows, ai_cfg.active_window_secs, ai_cfg.show_idle_tools) {
+                if let Some(e) = detect_qoder(&windows, &mut tracker, win_secs, ai_cfg.show_idle_tools) {
                     merged.push(e);
                 }
             }
             if ai_cfg.watch_cursor && !hooked_tools.iter().any(|t| t == "Cursor") {
-                if let Some(e) = detect_cursor(&windows, ai_cfg.active_window_secs, ai_cfg.show_idle_tools) {
+                if let Some(e) = detect_cursor(&windows, &mut tracker, win_secs, ai_cfg.show_idle_tools) {
                     merged.push(e);
                 }
             }
@@ -376,6 +410,7 @@ fn format_ai_item(entry: &AiTaskEntry, show_thinking: bool, show_quota: bool) ->
 
 fn detect_antigravity(
     windows: &[TopLevelWindowInfo],
+    tracker: &mut ActivityTracker,
     active_window_secs: u64,
     show_idle: bool,
 ) -> Option<AiTaskEntry> {
@@ -383,7 +418,6 @@ fn detect_antigravity(
     let home = std::env::var("USERPROFILE").ok()?;
     let agy_dir = PathBuf::from(home).join(".gemini").join("antigravity");
 
-    // 1. Find most recently modified presence lock file
     let presence_dir = agy_dir.join("presence");
     let mut latest_conv: Option<(String, u64)> = None;
     if let Ok(rd) = fs::read_dir(&presence_dir) {
@@ -404,19 +438,17 @@ fn detect_antigravity(
     let mut conv_title = win_title.clone().unwrap_or_default();
     let mut step = String::new();
     let mut thinking = String::new();
-    let mut newest_age = u64::MAX;
+    let mut transcript_sig = 0u64;
 
-    if let Some((ref conv_id, lock_age)) = latest_conv {
-        newest_age = lock_age;
-
+    if let Some((ref conv_id, _)) = latest_conv {
         let transcript = agy_dir
             .join("brain")
             .join(conv_id)
             .join(".system_generated")
             .join("logs")
             .join("transcript.jsonl");
-        if let Some(tage) = file_age_secs(&transcript) {
-            newest_age = newest_age.min(tage);
+        transcript_sig = file_change_signature(&transcript);
+        if transcript_sig != 0 {
             if let Some((is_thought, text)) = parse_antigravity_transcript_tail(&transcript) {
                 if is_thought {
                     thinking = text;
@@ -425,7 +457,6 @@ fn detect_antigravity(
                 }
             }
         }
-
         if conv_title.is_empty() {
             let db = agy_dir.join("conversation_summaries.db");
             if let Some(t) = lookup_antigravity_title(&db, conv_id) {
@@ -434,12 +465,8 @@ fn detect_antigravity(
         }
     }
 
-    if win_title.is_none() && newest_age > active_window_secs * 4 {
-        return None;
-    }
-
-    let is_running = newest_age <= active_window_secs;
-    if !is_running && !show_idle {
+    let is_running = tracker.observe("antigravity", transcript_sig, active_window_secs);
+    if !is_running && (!show_idle || win_title.is_none()) {
         return None;
     }
 
@@ -562,6 +589,7 @@ fn lookup_antigravity_title(db: &Path, conv_id: &str) -> Option<String> {
 
 fn detect_deepseek_harness(
     windows: &[TopLevelWindowInfo],
+    tracker: &mut ActivityTracker,
     active_window_secs: u64,
     show_idle: bool,
 ) -> Option<AiTaskEntry> {
@@ -570,19 +598,11 @@ fn detect_deepseek_harness(
     let dsh_dir = PathBuf::from(appdata).join("@deepseek-ai").join("dsh-desktop");
     let ops_path = dsh_dir.join("plugin-operations").join("operations.jsonl");
 
-    let ops_age = file_age_secs(&ops_path).unwrap_or(u64::MAX);
-    let dips_age = file_age_secs(&dsh_dir.join("DIPS-wal")).unwrap_or(u64::MAX);
-    let newest_age = ops_age.min(dips_age);
+    // Only track real plugin-operations log changes (ignore noisy Chromium DIPS-wal!)
+    let ops_sig = file_change_signature(&ops_path);
+    let is_running = tracker.observe("deepseek_harness", ops_sig, active_window_secs);
 
-    if win_title.is_none() && newest_age > active_window_secs * 4 {
-        return None;
-    }
-
-    let is_running = newest_age <= active_window_secs;
-    if !is_running && !show_idle && win_title.is_none() {
-        return None;
-    }
-    if !is_running && !show_idle {
+    if !is_running && (!show_idle || win_title.is_none()) {
         return None;
     }
 
@@ -640,14 +660,15 @@ fn parse_deepseek_ops_tail(path: &Path) -> Option<String> {
 
 fn detect_qoder(
     windows: &[TopLevelWindowInfo],
+    tracker: &mut ActivityTracker,
     active_window_secs: u64,
     show_idle: bool,
 ) -> Option<AiTaskEntry> {
     let win_title = find_window_title(windows, "qoder");
     let appdata = std::env::var("APPDATA").ok()?;
-    let userprofile = std::env::var("USERPROFILE").ok()?;
 
-    let mut newest_age = u64::MAX;
+    // Only track real chatEditingSessions file writes (ignore noisy vector indexer chat.db-wal!)
+    let mut chat_sig = 0u64;
     let ws_root = PathBuf::from(&appdata)
         .join("QoderCN")
         .join("User")
@@ -655,32 +676,12 @@ fn detect_qoder(
     if let Ok(rd) = fs::read_dir(&ws_root) {
         for ent in rd.flatten() {
             let chat_dir = ent.path().join("chatEditingSessions");
-            if let Some(age) = newest_file_age_in_dir(&chat_dir) {
-                newest_age = newest_age.min(age);
-            }
-        }
-    }
-    let vec_root = PathBuf::from(&userprofile)
-        .join(".qoder-cn")
-        .join("shared_client")
-        .join("index")
-        .join("vector")
-        .join("v5");
-    if let Ok(rd) = fs::read_dir(&vec_root) {
-        for ent in rd.flatten() {
-            let wal = ent.path().join("chat.db-wal");
-            if let Some(age) = file_age_secs(&wal) {
-                newest_age = newest_age.min(age);
-            }
+            chat_sig = chat_sig.wrapping_add(dir_change_signature(&chat_dir));
         }
     }
 
-    if win_title.is_none() && newest_age > active_window_secs * 4 {
-        return None;
-    }
-
-    let is_running = newest_age <= active_window_secs;
-    if !is_running && !show_idle {
+    let is_running = tracker.observe("qoder", chat_sig, active_window_secs);
+    if !is_running && (!show_idle || win_title.is_none()) {
         return None;
     }
 
@@ -702,7 +703,7 @@ fn detect_qoder(
         process_name: "Qoder CN IDE".to_string(),
         task: truncate_chars(&clean_title, 26),
         step: if is_running {
-            "AI 会话活跃".to_string()
+            "AI 正在编辑".to_string()
         } else {
             String::new()
         },
@@ -720,6 +721,7 @@ fn detect_qoder(
 
 fn detect_cursor(
     windows: &[TopLevelWindowInfo],
+    tracker: &mut ActivityTracker,
     active_window_secs: u64,
     show_idle: bool,
 ) -> Option<AiTaskEntry> {
@@ -730,20 +732,11 @@ fn detect_cursor(
         .join("User")
         .join("globalStorage");
 
-    let mut newest_age = u64::MAX;
-    if let Some(a) = newest_file_age_in_dir(&gs.join("anysphere.cursor-agent-worker")) {
-        newest_age = newest_age.min(a);
-    }
-    if let Some(a) = file_age_secs(&gs.join("state.vscdb-wal")) {
-        newest_age = newest_age.min(a);
-    }
+    // Only track real cursor-agent-worker writes (ignore noisy UI state.vscdb-wal!)
+    let worker_sig = dir_change_signature(&gs.join("anysphere.cursor-agent-worker"));
+    let is_running = tracker.observe("cursor", worker_sig, active_window_secs);
 
-    if win_title.is_none() && newest_age > active_window_secs * 4 {
-        return None;
-    }
-
-    let is_running = newest_age <= active_window_secs;
-    if !is_running && !show_idle {
+    if !is_running && (!show_idle || win_title.is_none()) {
         return None;
     }
 
@@ -760,7 +753,7 @@ fn detect_cursor(
         process_name: "Cursor".to_string(),
         task: truncate_chars(&clean_title, 26),
         step: if is_running {
-            "Agent Worker 活跃".to_string()
+            "Agent 执行中".to_string()
         } else {
             String::new()
         },
@@ -791,21 +784,38 @@ fn file_age_secs(path: &Path) -> Option<u64> {
     now.duration_since(mtime).ok().map(|d| d.as_secs())
 }
 
-fn newest_file_age_in_dir(dir: &Path) -> Option<u64> {
-    let rd = fs::read_dir(dir).ok()?;
-    let now = SystemTime::now();
-    let mut best: Option<u64> = None;
+fn file_change_signature(path: &Path) -> u64 {
+    let Ok(meta) = fs::metadata(path) else {
+        return 0;
+    };
+    let len = meta.len();
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    mtime_ms.wrapping_mul(31).wrapping_add(len).max(1)
+}
+
+fn dir_change_signature(dir: &Path) -> u64 {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut acc = 0u64;
     for ent in rd.flatten() {
         if let Ok(meta) = ent.metadata() {
-            if let Ok(mt) = meta.modified() {
-                if let Ok(age) = now.duration_since(mt) {
-                    let secs = age.as_secs();
-                    best = Some(best.map_or(secs, |b| b.min(secs)));
-                }
-            }
+            let len = meta.len();
+            let mt = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            acc = acc.wrapping_add(mt.wrapping_mul(17).wrapping_add(len));
         }
     }
-    best
+    acc
 }
 
 fn read_file_tail(path: &Path, max_bytes: u64) -> Option<String> {

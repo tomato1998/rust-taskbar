@@ -1,6 +1,5 @@
-use crate::autostart;
 use crate::collectors::CollectorRuntime;
-use crate::config::{AppConfig, BarAnchor, DockMode};
+use crate::config::{AppConfig, BarAnchor};
 use crate::engine::DisplayEngine;
 use crate::gdiplus::create_programmatic_tray_icon;
 use crate::model::ModuleId;
@@ -11,10 +10,7 @@ use crate::taskbar::{
     apply_bar_position, apply_dock_mode, compute_placement, probe_taskbar, BarPlacement,
 };
 use crate::tray::{
-    show_bar_menu, show_tray_menu, TrayIcon, CMD_COMPLETE_ACTIVE_TODO, CMD_EXIT,
-    CMD_MARK_WECHAT_READ, CMD_OPEN_SETTINGS, CMD_QUICK_ADD_TODO, CMD_RESTART,
-    CMD_SNOOZE_ACTIVE_TODO, CMD_SWITCH_AI, CMD_SWITCH_LYRICS, CMD_SWITCH_STOCK, CMD_SWITCH_TODO,
-    CMD_SWITCH_WECHAT, CMD_TOGGLE_AUTOSTART, CMD_TOGGLE_DOCK_MODE, CMD_TOGGLE_PAUSE, WM_TRAYICON,
+    show_minimal_menu, TrayIcon, CMD_EXIT, CMD_OPEN_SETTINGS, CMD_RESTART, WM_TRAYICON,
 };
 use crate::win_util::{
     activate_window_by_process, get_time_sec, is_alt_down, is_foreground_fullscreen_covering,
@@ -190,8 +186,8 @@ impl TaskbarApp {
             let raw_ptr = Rc::into_raw(state.clone());
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr as isize);
 
-            // Start 1s maintenance timer for taskbar tracking & idle carousel ticks
-            SetTimer(hwnd, TIMER_MAINT, 1000, None);
+            // Start 2.5s maintenance timer for taskbar tracking & idle carousel ticks
+            SetTimer(hwnd, TIMER_MAINT, 2500, None);
 
             {
                 let mut st = state.borrow_mut();
@@ -348,87 +344,6 @@ fn open_settings(state_rc: &Rc<RefCell<BarState>>, initial_tab: usize) {
 
 unsafe fn handle_menu_cmd(state_rc: &Rc<RefCell<BarState>>, cmd: u32) {
     match cmd {
-        CMD_SWITCH_LYRICS => {
-            let mut st = state_rc.borrow_mut();
-            st.engine.jump_to_module(ModuleId::Lyrics);
-            paint_bar(&mut st);
-            sync_anim_timer(&mut st);
-        }
-        CMD_SWITCH_STOCK => {
-            let mut st = state_rc.borrow_mut();
-            st.engine.jump_to_module(ModuleId::Stock);
-            paint_bar(&mut st);
-            sync_anim_timer(&mut st);
-        }
-        CMD_SWITCH_AI => {
-            let mut st = state_rc.borrow_mut();
-            st.engine.jump_to_module(ModuleId::AiTasks);
-            paint_bar(&mut st);
-            sync_anim_timer(&mut st);
-        }
-        CMD_SWITCH_WECHAT => {
-            let mut st = state_rc.borrow_mut();
-            st.engine.jump_to_module(ModuleId::WeChat);
-            paint_bar(&mut st);
-            sync_anim_timer(&mut st);
-        }
-        CMD_SWITCH_TODO => {
-            let mut st = state_rc.borrow_mut();
-            st.engine.jump_to_module(ModuleId::Todo);
-            paint_bar(&mut st);
-            sync_anim_timer(&mut st);
-        }
-        CMD_TOGGLE_PAUSE => {
-            let mut st = state_rc.borrow_mut();
-            st.engine.toggle_manual_pause();
-            paint_bar(&mut st);
-            sync_anim_timer(&mut st);
-        }
-        CMD_TOGGLE_DOCK_MODE => {
-            let mut st = state_rc.borrow_mut();
-            st.cfg.bar.dock_mode = match st.cfg.bar.dock_mode {
-                DockMode::Embedded => DockMode::Overlay,
-                DockMode::Overlay => DockMode::Embedded,
-            };
-            let _ = st.cfg.save_to_path(&st.cfg_path);
-            refresh_taskbar_geometry(&mut st, true);
-            paint_bar(&mut st);
-        }
-        CMD_TOGGLE_AUTOSTART => {
-            let cur = autostart::is_autostart_enabled();
-            let _ = autostart::set_autostart(!cur);
-        }
-        CMD_QUICK_ADD_TODO => {
-            open_settings(state_rc, 5);
-        }
-        CMD_COMPLETE_ACTIVE_TODO => {
-            let mut st = state_rc.borrow_mut();
-            if let Some(id) = st.runtime.todo_store.first_active_id() {
-                st.runtime.todo_store.complete_todo(&id, &st.runtime.hub);
-                st.engine.clear_interrupt();
-                let snaps = st.runtime.hub.snapshot_all();
-                st.engine.sync_snapshots(snaps);
-                paint_bar(&mut st);
-            }
-        }
-        CMD_SNOOZE_ACTIVE_TODO => {
-            let mut st = state_rc.borrow_mut();
-            if let Some(id) = st.runtime.todo_store.first_active_id() {
-                st.runtime.todo_store.snooze_todo(&id, 10, &st.runtime.hub);
-                st.engine.clear_interrupt();
-                let snaps = st.runtime.hub.snapshot_all();
-                st.engine.sync_snapshots(snaps);
-                paint_bar(&mut st);
-            }
-        }
-        CMD_MARK_WECHAT_READ => {
-            let mut st = state_rc.borrow_mut();
-            st.runtime.wechat_store.mark_all_read(&st.runtime.hub);
-            st.engine.clear_module_notification(ModuleId::WeChat);
-            let snaps = st.runtime.hub.snapshot_all();
-            st.engine.sync_snapshots(snaps);
-            paint_bar(&mut st);
-        }
         CMD_OPEN_SETTINGS => {
             open_settings(state_rc, 0);
         }
@@ -482,7 +397,7 @@ unsafe fn handle_left_click(state_rc: &Rc<RefCell<BarState>>) {
         }
     }
     if open_todo_tab {
-        open_settings(state_rc, 5);
+        open_settings(state_rc, 6);
     }
 }
 
@@ -555,12 +470,14 @@ unsafe extern "system" fn bar_wnd_proc(
 
                 if wparam == TIMER_MAINT {
                     refresh_taskbar_geometry(&mut st, false);
-                    let cfg_clone = st.cfg.clone();
-                    let s = st.placement.dpi_scale;
-                    if st.engine.tick_scaled(dt.max(0.2), s, &cfg_clone) {
-                        paint_bar(&mut st);
+                    if !st.anim_timer_running {
+                        let cfg_clone = st.cfg.clone();
+                        let s = st.placement.dpi_scale;
+                        if st.engine.tick_scaled(dt.max(0.2), s, &cfg_clone) {
+                            paint_bar(&mut st);
+                        }
+                        sync_anim_timer(&mut st);
                     }
-                    sync_anim_timer(&mut st);
                 } else if wparam == TIMER_ANIM {
                     let cfg_clone = st.cfg.clone();
                     let s = st.placement.dpi_scale;
@@ -693,43 +610,14 @@ unsafe extern "system" fn bar_wnd_proc(
             0
         }
         WM_RBUTTONUP => {
-            let menu_state = state_rc.try_borrow().ok().map(|st| {
-                let active = st
-                    .engine
-                    .slots
-                    .first()
-                    .map(|s| s.current_module)
-                    .unwrap_or(ModuleId::Lyrics);
-                (
-                    active,
-                    st.engine.manual_paused,
-                    st.cfg.bar.dock_mode,
-                    st.runtime.todo_store.first_active_id().is_some(),
-                    st.runtime.wechat_store.unread_count() > 0,
-                )
-            });
-            if let Some((active_mod, paused, dock_mode, has_todo, has_wx)) = menu_state {
-                let cmd = show_bar_menu(
-                    hwnd,
-                    active_mod,
-                    paused,
-                    dock_mode,
-                    autostart::is_autostart_enabled(),
-                    has_todo,
-                    has_wx,
-                );
-                handle_menu_cmd(&state_rc, cmd);
-            }
+            let cmd = show_minimal_menu(hwnd);
+            handle_menu_cmd(&state_rc, cmd);
             0
         }
         WM_TRAYICON => {
             let ev = (lparam & 0xFFFF) as u32;
             if ev == WM_RBUTTONUP {
-                let paused = state_rc
-                    .try_borrow()
-                    .map(|st| st.engine.manual_paused)
-                    .unwrap_or(false);
-                let cmd = show_tray_menu(hwnd, paused, autostart::is_autostart_enabled());
+                let cmd = show_minimal_menu(hwnd);
                 handle_menu_cmd(&state_rc, cmd);
             } else if ev == WM_LBUTTONUP {
                 open_settings(&state_rc, 0);

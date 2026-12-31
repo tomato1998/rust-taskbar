@@ -92,7 +92,7 @@ pub fn spawn_stock_collector(
                     let first = alert_items[0].clone();
                     hub.push_interrupt(InterruptEvent {
                         module: ModuleId::Stock,
-                        badge: "⚡ 异动预警".to_string(),
+                        badge: "异动预警".to_string(),
                         badge_color: 0xFFD9_2D20,
                         item: first,
                         items: alert_items,
@@ -111,7 +111,7 @@ pub fn spawn_stock_collector(
                         if let Some(first) = items.first().cloned() {
                             hub.push_interrupt(InterruptEvent {
                                 module: ModuleId::Stock,
-                                badge: "📈 行情播报".to_string(),
+                                badge: "行情播报".to_string(),
                                 badge_color: ModuleId::Stock.default_badge_color(),
                                 item: first,
                                 items,
@@ -201,7 +201,7 @@ fn build_stock_item(
 
     let mut spans = Vec::with_capacity(4);
     if is_alert {
-        spans.push(TextSpan::bold("⚡", SpanTone::Warning));
+        spans.push(TextSpan::bold("! ", SpanTone::Warning));
     }
     spans.push(TextSpan::bold(format!("{label} "), SpanTone::StockName));
     spans.push(TextSpan::colored(format!("{:.2} ", q.price), tone));

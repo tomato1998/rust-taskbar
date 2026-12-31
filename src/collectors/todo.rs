@@ -191,11 +191,6 @@ impl TodoStore {
         changed
     }
 
-    pub fn first_active_id(&self) -> Option<String> {
-        let guard = self.items.read().ok()?;
-        guard.iter().find(|t| !t.done).map(|t| t.id.clone())
-    }
-
     pub fn check_due_and_refresh(&self, hub: &StateHub) -> bool {
         let now_tuple = local_now_ymd_hm();
         let now_ep = epoch_secs();
@@ -239,7 +234,7 @@ impl TodoStore {
                     }
                     hub.push_interrupt(InterruptEvent {
                         module: ModuleId::Todo,
-                        badge: "⏰ 待办到期".to_string(),
+                        badge: "待办到期".to_string(),
                         badge_color: 0xFFEF_4444,
                         item: format_todo_display(item, true),
                         items: Vec::new(),
@@ -259,7 +254,7 @@ impl TodoStore {
                     triggered = true;
                     hub.push_interrupt(InterruptEvent {
                         module: ModuleId::Todo,
-                        badge: "⏰ 即将到期".to_string(),
+                        badge: "即将到期".to_string(),
                         badge_color: 0xFFF5_9E0B,
                         item: format_todo_display(item, false),
                         items: Vec::new(),
@@ -331,7 +326,7 @@ impl TodoStore {
         let snap = ModuleSnapshot {
             module: ModuleId::Todo,
             badge: if due_count > 0 {
-                format!("⏰ 待办({due_count})")
+                format!("待办({due_count})")
             } else {
                 "待办".to_string()
             },

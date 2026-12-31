@@ -198,10 +198,6 @@ impl DisplayEngine {
         }
     }
 
-    pub fn clear_module_notification(&mut self, module: ModuleId) {
-        self.notifications.remove(&module);
-    }
-
     pub fn toggle_manual_pause(&mut self) -> bool {
         self.manual_paused = !self.manual_paused;
         self.manual_paused
@@ -316,14 +312,6 @@ impl DisplayEngine {
         let next = enabled_all[next_pos];
         self.slots[slot_idx].switch_to(next);
         self.manual_override = Some((next, 12.0));
-    }
-
-    pub fn jump_to_module(&mut self, module: ModuleId) {
-        self.notifications.clear();
-        if let Some(slot) = self.slots.first_mut() {
-            slot.switch_to(module);
-        }
-        self.manual_override = Some((module, 15.0));
     }
 
     pub fn step_item_in_slot(&mut self, slot_idx: usize) {

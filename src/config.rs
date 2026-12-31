@@ -127,7 +127,7 @@ impl Default for BarConfig {
             hide_in_fullscreen: true,
             hide_when_idle: true,
             allow_drag: true,
-            fps: 30,
+            fps: 60,
         }
     }
 }
@@ -375,7 +375,7 @@ impl Default for AiTasksModuleConfig {
             show_idle_tools: false,
             show_thinking: true,
             show_quota: true,
-            active_window_secs: 90,
+            active_window_secs: 15,
         }
     }
 }
@@ -491,7 +491,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            config_version: 2,
+            config_version: 3,
             bar: BarConfig::default(),
             appearance: AppearanceConfig::default(),
             scroll: ScrollConfig::default(),
@@ -561,9 +561,8 @@ impl AppConfig {
     pub fn load_or_create(path: &Path) -> Self {
         if let Ok(content) = fs::read_to_string(path) {
             if let Ok(mut cfg) = toml::from_str::<AppConfig>(&content) {
-                // Migrate legacy v0.1 configs (missing config_version) to v0.2 priority/event defaults
+                let mut migrated = false;
                 if !content.contains("config_version") || cfg.config_version < 2 {
-                    cfg.config_version = 2;
                     cfg.bar.hide_when_idle = true;
                     cfg.modules.wechat.playback.display_mode = ModuleDisplayMode::EventOnly;
                     cfg.modules.wechat.playback.priority = 95;
@@ -578,11 +577,20 @@ impl AppConfig {
                     cfg.modules.stock.playback.notify_secs = 15;
                     cfg.modules.lyrics.playback.display_mode = ModuleDisplayMode::AlwaysWhenActive;
                     cfg.modules.lyrics.playback.priority = 50;
-                    cfg.sanitize();
-                    let _ = cfg.save_to_path(path);
-                    return cfg;
+                    migrated = true;
+                }
+                if cfg.config_version < 3 {
+                    cfg.bar.fps = 60;
+                    if cfg.modules.ai_tasks.active_window_secs >= 60 {
+                        cfg.modules.ai_tasks.active_window_secs = 15;
+                    }
+                    cfg.config_version = 3;
+                    migrated = true;
                 }
                 cfg.sanitize();
+                if migrated {
+                    let _ = cfg.save_to_path(path);
+                }
                 return cfg;
             }
         }
