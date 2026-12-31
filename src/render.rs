@@ -19,8 +19,8 @@ use crate::gdiplus::{
     STRING_TRIMMING_NONE, TEXT_RENDERING_HINT_ANTI_ALIAS, UNIT_PIXEL,
 };
 use crate::icons::{
-    draw_ai_sparkle_icon, draw_music_note_icon, draw_music_spectrum, draw_netease_icon,
-    draw_stock_icon, draw_todo_icon, draw_wechat_icon,
+    draw_music_note_icon, draw_music_spectrum, draw_wechat_icon, resolve_ai_brand_icon, BrandIcon,
+    BrandIconCache,
 };
 use crate::model::{ModuleId, SpanTone, TextSpan};
 use crate::win_util::{get_time_sec, is_taskbar_light_theme, to_wide};
@@ -60,6 +60,7 @@ pub struct BarRenderer {
     fmt_typo: *mut GpStringFormat,
     fmt_badge: *mut GpStringFormat,
     font_cache: Vec<CachedFonts>,
+    icons: BrandIconCache,
 }
 
 impl Drop for BarRenderer {
@@ -83,6 +84,7 @@ impl BarRenderer {
             fmt_typo: ptr::null_mut(),
             fmt_badge: ptr::null_mut(),
             font_cache: Vec::new(),
+            icons: BrandIconCache::new(),
         }
     }
 
@@ -313,6 +315,7 @@ impl BarRenderer {
 
                 let (content_w, viewport_x, viewport_w, scrolled) = draw_slot(
                     g,
+                    &mut self.icons,
                     frame,
                     sx,
                     slot_w,
@@ -361,6 +364,7 @@ impl BarRenderer {
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_slot(
     g: *mut GpGraphics,
+    icons: &mut BrandIconCache,
     frame: &ResolvedSlotFrame,
     slot_x: f32,
     slot_w: f32,
@@ -392,9 +396,9 @@ unsafe fn draw_slot(
 
         match frame.module {
             ModuleId::Lyrics => {
-                // Daozai-inspired clean NetEase red disc + animated 5-bar music spectrum
+                // Official NetEase Cloud Music brand icon + Daozai-style animated 5-bar spectrum
                 if frame.badge.contains("网易云") {
-                    draw_netease_icon(g, cursor_x, icon_y, icon_sz, icon_a);
+                    icons.draw(g, BrandIcon::NetEase, cursor_x, icon_y, icon_sz);
                 } else {
                     draw_music_note_icon(g, cursor_x, icon_y, icon_sz, icon_a);
                 }
@@ -425,21 +429,22 @@ unsafe fn draw_slot(
                 cursor_x += spec_w + 7.0 * s;
             }
             ModuleId::WeChat => {
-                // Iconic WeChat green dual-bubble brand icon (with subtle alert dot when notifying)
+                // Pure floating dual-tone green WeChat bubbles (no green box background!)
                 draw_wechat_icon(
                     g,
                     cursor_x,
                     icon_y,
-                    icon_sz,
+                    icon_sz + 2.0 * s,
                     icon_a,
                     frame.pulse_phase,
                     frame.is_interrupt,
                 );
-                cursor_x += icon_sz + 7.0 * s;
+                cursor_x += icon_sz + 8.0 * s;
             }
             ModuleId::Stock => {
-                draw_stock_icon(g, cursor_x, icon_y, icon_sz, frame.badge_color, icon_a);
-                cursor_x += icon_sz + 6.0 * s;
+                // Official Tonghuashun (同花顺) icon
+                icons.draw(g, BrandIcon::Tonghuashun, cursor_x, icon_y, icon_sz);
+                cursor_x += icon_sz + 6.5 * s;
                 if frame.is_interrupt {
                     cursor_x += draw_compact_pill(
                         g,
@@ -457,8 +462,11 @@ unsafe fn draw_slot(
                 }
             }
             ModuleId::AiTasks => {
-                draw_ai_sparkle_icon(g, cursor_x, icon_y, icon_sz, frame.badge_color, icon_a);
-                cursor_x += icon_sz + 6.0 * s;
+                // Official per-Agent icon (Antigravity / T3 Code / Cursor / Qoder / DeepSeek)
+                let first_span = frame.spans.first().map(|sp| sp.text.as_str()).unwrap_or("");
+                let ai_icon = resolve_ai_brand_icon(frame.click_process.as_deref(), first_span);
+                icons.draw(g, ai_icon, cursor_x, icon_y, icon_sz);
+                cursor_x += icon_sz + 6.5 * s;
                 if frame.is_interrupt
                     && (frame.badge.contains("待确认")
                         || frame.badge.contains("完成")
@@ -481,8 +489,9 @@ unsafe fn draw_slot(
                 }
             }
             ModuleId::Todo => {
-                draw_todo_icon(g, cursor_x, icon_y, icon_sz, frame.badge_color, icon_a);
-                cursor_x += icon_sz + 6.0 * s;
+                // Official Microsoft To Do blue gradient checkmark icon
+                icons.draw(g, BrandIcon::MsTodo, cursor_x, icon_y, icon_sz);
+                cursor_x += icon_sz + 6.5 * s;
                 if frame.is_interrupt {
                     cursor_x += draw_compact_pill(
                         g,

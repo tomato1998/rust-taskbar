@@ -19,9 +19,11 @@ pub type GpPath = c_void;
 pub type GpFontFamily = c_void;
 pub type GpFont = c_void;
 pub type GpStringFormat = c_void;
+pub type GpImage = c_void;
 
 pub const SMOOTHING_MODE_HIGH_QUALITY: i32 = 4;
 pub const PIXEL_OFFSET_MODE_HIGH_QUALITY: i32 = 2;
+pub const INTERPOLATION_MODE_HIGH_QUALITY_BICUBIC: i32 = 7;
 pub const TEXT_RENDERING_HINT_ANTI_ALIAS: i32 = 4;
 pub const UNIT_PIXEL: i32 = 2;
 pub const STRING_ALIGNMENT_NEAR: i32 = 0;
@@ -73,7 +75,22 @@ extern "system" {
     pub fn GdipDeleteGraphics(graphics: *mut GpGraphics) -> GpStatus;
     pub fn GdipSetSmoothingMode(graphics: *mut GpGraphics, mode: i32) -> GpStatus;
     pub fn GdipSetPixelOffsetMode(graphics: *mut GpGraphics, mode: i32) -> GpStatus;
+    pub fn GdipSetInterpolationMode(graphics: *mut GpGraphics, mode: i32) -> GpStatus;
     pub fn GdipSetTextRenderingHint(graphics: *mut GpGraphics, mode: i32) -> GpStatus;
+
+    pub fn GdipCreateBitmapFromStream(
+        stream: *mut c_void,
+        bitmap: *mut *mut GpImage,
+    ) -> GpStatus;
+    pub fn GdipDisposeImage(image: *mut GpImage) -> GpStatus;
+    pub fn GdipDrawImageRect(
+        graphics: *mut GpGraphics,
+        image: *mut GpImage,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    ) -> GpStatus;
 
     pub fn GdipSetClipRect(
         graphics: *mut GpGraphics,
@@ -123,22 +140,6 @@ extern "system" {
         y1: f32,
         x2: f32,
         y2: f32,
-    ) -> GpStatus;
-    pub fn GdipDrawLines(
-        graphics: *mut GpGraphics,
-        pen: *mut GpPen,
-        points: *const PointF,
-        count: i32,
-    ) -> GpStatus;
-    pub fn GdipDrawArc(
-        graphics: *mut GpGraphics,
-        pen: *mut GpPen,
-        x: f32,
-        y: f32,
-        width: f32,
-        height: f32,
-        start_angle: f32,
-        sweep_angle: f32,
     ) -> GpStatus;
     pub fn GdipFillEllipse(
         graphics: *mut GpGraphics,
@@ -205,6 +206,49 @@ extern "system" {
         codepoints_fitted: *mut i32,
         lines_filled: *mut i32,
     ) -> GpStatus;
+}
+
+/// Decodes an embedded PNG/ICO byte slice directly into a GDI+ `GpImage` via Windows built-in
+/// `shlwapi.dll` (`SHCreateMemStream`) + `gdiplus.dll` (zero external crates or static import libs).
+pub unsafe fn load_gp_image_from_bytes(bytes: &[u8]) -> *mut GpImage {
+    use crate::win_util::to_wide;
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    type ShCreateMemStreamFn = unsafe extern "system" fn(*const u8, u32) -> *mut c_void;
+    static SH_CREATE_MEM_STREAM: OnceLock<Option<ShCreateMemStreamFn>> = OnceLock::new();
+
+    if bytes.is_empty() {
+        return ptr::null_mut();
+    }
+    let Some(create_stream) = *SH_CREATE_MEM_STREAM.get_or_init(|| {
+        let dll = to_wide("shlwapi.dll");
+        let h = LoadLibraryW(dll.as_ptr());
+        if h.is_null() {
+            return None;
+        }
+        let p = GetProcAddress(h, c"SHCreateMemStream".as_ptr() as *const u8)?;
+        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, ShCreateMemStreamFn>(p))
+    }) else {
+        return ptr::null_mut();
+    };
+
+    let stream = create_stream(bytes.as_ptr(), bytes.len() as u32);
+    if stream.is_null() {
+        return ptr::null_mut();
+    }
+    let mut img: *mut GpImage = ptr::null_mut();
+    let status = GdipCreateBitmapFromStream(stream, &mut img);
+    // Release IStream COM object (IUnknown::Release is vtable slot 2)
+    let vtable = *(stream as *const *const *const c_void);
+    let release_fn: unsafe extern "system" fn(*mut c_void) -> u32 =
+        std::mem::transmute_copy(&*vtable.add(2));
+    release_fn(stream);
+    if status == 0 {
+        img
+    } else {
+        ptr::null_mut()
+    }
 }
 
 #[inline]

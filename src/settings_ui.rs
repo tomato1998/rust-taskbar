@@ -7,7 +7,8 @@ use crate::config::{
     PrivacyMode, ScrollStyle, StockColorScheme, StockWatchItem, ThemeMode, TransitionStyle,
 };
 use crate::gdiplus::{
-    argb, create_rounded_rect_path, GdipCreateFont, GdipCreateFontFamilyFromName,
+    argb, create_programmatic_tray_icon, create_rounded_rect_path, GdipCreateFont,
+    GdipCreateFontFamilyFromName,
     GdipCreateFromHDC, GdipCreatePen1, GdipCreateSolidFill, GdipCreateStringFormat,
     GdipDeleteBrush, GdipDeleteFont, GdipDeleteFontFamily, GdipDeleteGraphics, GdipDeletePath,
     GdipDeletePen, GdipDeleteStringFormat, GdipDrawLine, GdipDrawPath, GdipDrawString,
@@ -37,16 +38,17 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetDlgCtrlID, GetWindowLongPtrW,
-    GetWindowTextW, LoadCursorW, MessageBoxW, RegisterClassW, SendMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, BM_GETCHECK, BM_SETCHECK,
-    BS_AUTOCHECKBOX, BS_OWNERDRAW, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
-    CBS_DROPDOWNLIST, ES_AUTOHSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, IDC_ARROW,
-    LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, LBS_NOTIFY, MB_ICONINFORMATION,
-    MB_OK, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC,
-    WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT,
-    WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_EX_CLIENTEDGE, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VSCROLL,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, GetClientRect, GetDlgCtrlID,
+    GetWindowLongPtrW, GetWindowTextW, LoadCursorW, MessageBoxW, RegisterClassW, SendMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, BM_GETCHECK,
+    BM_SETCHECK, BS_AUTOCHECKBOX, BS_OWNERDRAW, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL,
+    CB_SETCURSEL, CBS_DROPDOWNLIST, ES_AUTOHSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA,
+    HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT,
+    LB_SETCURSEL, LBS_NOTIFY, MB_ICONINFORMATION, MB_OK, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_CLOSE,
+    WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND,
+    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_SETFONT, WM_SETICON, WNDCLASSW, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VSCROLL,
 };
 
 const SETTINGS_CLASS: &str = "RustTaskbarFluentSettingsWnd";
@@ -232,6 +234,7 @@ struct SettingsState {
     font_bold: HFONT,
     canvas_brush: HBRUSH,
     card_brush: HBRUSH,
+    window_icon: HICON,
     dpi_scale: f32,
 }
 
@@ -249,6 +252,9 @@ impl Drop for SettingsState {
             }
             if !self.card_brush.is_null() {
                 DeleteObject(self.card_brush);
+            }
+            if !self.window_icon.is_null() {
+                DestroyIcon(self.window_icon);
             }
         }
     }
@@ -352,6 +358,12 @@ pub fn open_settings_window(
         let canvas_brush = CreateSolidBrush(CANVAS_BGR);
         let card_brush = CreateSolidBrush(CARD_BGR);
 
+        let window_icon = create_programmatic_tray_icon();
+        if !window_icon.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, window_icon as LPARAM);
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG as WPARAM, window_icon as LPARAM);
+        }
+
         let ordered_modules = cfg.ordered_modules();
         let first_mod = ordered_modules.first().copied().unwrap_or(ModuleId::Lyrics);
 
@@ -374,6 +386,7 @@ pub fn open_settings_window(
             font_bold,
             canvas_brush,
             card_brush,
+            window_icon,
             dpi_scale: s,
         });
 
@@ -1383,7 +1396,7 @@ unsafe fn paint_fluent_chrome(st: &SettingsState, hdc: HDC, rc: &RECT) {
     );
     gp_draw_text(
         g,
-        "v0.4.0 · 任务栏信息条",
+        "v0.4.1 · 任务栏信息条",
         18.0 * s,
         44.0 * s,
         164.0 * s,

@@ -1,14 +1,112 @@
-//! Native GDI+ vector brand icons & Daozai-inspired animated music spectrum.
-//! Zero external image assets or SVG dependencies — scales crisply at any Windows DPI (100%-300%).
+//! Embedded official brand icons (64x64 transparent PNGs decoded natively via GDI+)
+//! plus crisp floating WeChat dual-bubble vector icon and Daozai-style animated music spectrum.
 
 use crate::gdiplus::{
-    argb, create_rounded_rect_path, with_alpha, GdipCreatePen1, GdipCreateSolidFill,
-    GdipDeleteBrush, GdipDeletePath, GdipDeletePen, GdipDrawArc, GdipDrawLine, GdipDrawLines,
-    GdipFillEllipse, GdipFillPath, GdipFillPolygon, GdipSetPenEndCap, GdipSetPenLineJoin,
-    GdipSetPenStartCap, GpBrush, GpGraphics, GpPen, GpSolidFill, PointF, FILL_MODE_ALTERNATE,
+    argb, create_rounded_rect_path, load_gp_image_from_bytes, GdipCreatePen1, GdipCreateSolidFill,
+    GdipDeleteBrush, GdipDeletePath, GdipDeletePen, GdipDisposeImage, GdipDrawImageRect,
+    GdipDrawLine, GdipFillEllipse, GdipFillPath, GdipFillPolygon, GdipSetInterpolationMode,
+    GdipSetPenEndCap, GdipSetPenLineJoin, GdipSetPenStartCap, GpBrush, GpGraphics, GpImage, GpPen,
+    GpSolidFill, PointF, FILL_MODE_ALTERNATE, INTERPOLATION_MODE_HIGH_QUALITY_BICUBIC,
     LINE_CAP_ROUND, LINE_JOIN_ROUND, UNIT_PIXEL,
 };
 use std::ptr;
+
+static PNG_NETEASE: &[u8] = include_bytes!("../assets/icons/netease.png");
+static PNG_TONGHUASHUN: &[u8] = include_bytes!("../assets/icons/tonghuashun.png");
+static PNG_MS_TODO: &[u8] = include_bytes!("../assets/icons/ms_todo.png");
+static PNG_AI_ANTIGRAVITY: &[u8] = include_bytes!("../assets/icons/ai_antigravity.png");
+static PNG_AI_CURSOR: &[u8] = include_bytes!("../assets/icons/ai_cursor.png");
+static PNG_AI_DEEPSEEK: &[u8] = include_bytes!("../assets/icons/ai_deepseek.png");
+static PNG_AI_QODER: &[u8] = include_bytes!("../assets/icons/ai_qoder.png");
+static PNG_AI_T3CODE: &[u8] = include_bytes!("../assets/icons/ai_t3code.png");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrandIcon {
+    NetEase = 0,
+    Tonghuashun = 1,
+    MsTodo = 2,
+    AiAntigravity = 3,
+    AiCursor = 4,
+    AiDeepSeek = 5,
+    AiQoder = 6,
+    AiT3Code = 7,
+}
+
+const BRAND_ICON_COUNT: usize = 8;
+
+/// Per-renderer cache of decoded GDI+ `GpImage` handles (zero per-frame PNG decoding).
+pub struct BrandIconCache {
+    images: [*mut GpImage; BRAND_ICON_COUNT],
+    loaded: [bool; BRAND_ICON_COUNT],
+}
+
+impl BrandIconCache {
+    pub fn new() -> Self {
+        Self {
+            images: [ptr::null_mut(); BRAND_ICON_COUNT],
+            loaded: [false; BRAND_ICON_COUNT],
+        }
+    }
+
+    pub unsafe fn draw(&mut self, g: *mut GpGraphics, icon: BrandIcon, x: f32, y: f32, size: f32) {
+        let idx = icon as usize;
+        if !self.loaded[idx] {
+            self.loaded[idx] = true;
+            let bytes = match icon {
+                BrandIcon::NetEase => PNG_NETEASE,
+                BrandIcon::Tonghuashun => PNG_TONGHUASHUN,
+                BrandIcon::MsTodo => PNG_MS_TODO,
+                BrandIcon::AiAntigravity => PNG_AI_ANTIGRAVITY,
+                BrandIcon::AiCursor => PNG_AI_CURSOR,
+                BrandIcon::AiDeepSeek => PNG_AI_DEEPSEEK,
+                BrandIcon::AiQoder => PNG_AI_QODER,
+                BrandIcon::AiT3Code => PNG_AI_T3CODE,
+            };
+            self.images[idx] = load_gp_image_from_bytes(bytes);
+        }
+        let img = self.images[idx];
+        if !img.is_null() {
+            GdipSetInterpolationMode(g, INTERPOLATION_MODE_HIGH_QUALITY_BICUBIC);
+            GdipDrawImageRect(g, img, x, y, size, size);
+        }
+    }
+}
+
+impl Drop for BrandIconCache {
+    fn drop(&mut self) {
+        unsafe {
+            for img in &mut self.images {
+                if !img.is_null() {
+                    GdipDisposeImage(*img);
+                    *img = ptr::null_mut();
+                }
+            }
+        }
+    }
+}
+
+/// Resolves the matching official Agent brand icon from process name or display label.
+pub fn resolve_ai_brand_icon(click_process: Option<&str>, first_span: &str) -> BrandIcon {
+    let mut combined = String::new();
+    if let Some(p) = click_process {
+        combined.push_str(p);
+        combined.push(' ');
+    }
+    combined.push_str(first_span);
+    let low = combined.to_ascii_lowercase();
+
+    if low.contains("antigravity") || low.contains("agy") {
+        BrandIcon::AiAntigravity
+    } else if low.contains("t3") {
+        BrandIcon::AiT3Code
+    } else if low.contains("cursor") {
+        BrandIcon::AiCursor
+    } else if low.contains("qoder") {
+        BrandIcon::AiQoder
+    } else {
+        BrandIcon::AiDeepSeek
+    }
+}
 
 unsafe fn create_round_pen(color: u32, width: f32) -> *mut GpPen {
     let mut pen: *mut GpPen = ptr::null_mut();
@@ -60,67 +158,6 @@ unsafe fn fill_poly(g: *mut GpGraphics, pts: &[PointF], color: u32) {
             FILL_MODE_ALTERNATE,
         );
         GdipDeleteBrush(br as *mut GpBrush);
-    }
-}
-
-/// Draws the unmistakable NetEase Cloud Music crimson disc icon with stylized white cloud-note mark.
-pub unsafe fn draw_netease_icon(g: *mut GpGraphics, x: f32, y: f32, size: f32, alpha: u8) {
-    let red = argb(alpha, 230, 0, 38); // NetEase official crimson #E60026
-    fill_ellipse(g, x, y, size, size, red);
-
-    // Subtle soft highlight arc along top-left edge
-    let hl_pen = create_round_pen(argb((alpha as f32 * 0.22) as u8, 255, 255, 255), size * 0.055);
-    if !hl_pen.is_null() {
-        GdipDrawArc(
-            g,
-            hl_pen,
-            x + size * 0.06,
-            y + size * 0.06,
-            size * 0.88,
-            size * 0.88,
-            205.0,
-            100.0,
-        );
-        GdipDeletePen(hl_pen);
-    }
-
-    let white = argb(alpha, 255, 255, 255);
-    let sw = (size * 0.095).max(1.2);
-    let pen = create_round_pen(white, sw);
-    if !pen.is_null() {
-        // Outer iconic open vinyl/clef ring (approx 275 deg sweep)
-        let r1 = size * 0.54;
-        let ox = x + (size - r1) * 0.5;
-        let oy = y + (size - r1) * 0.5 + size * 0.04;
-        GdipDrawArc(g, pen, ox, oy, r1, r1, -60.0, 278.0);
-
-        // Inner small curved loop around note center
-        let r2 = size * 0.24;
-        let ix = x + (size - r2) * 0.5 - size * 0.01;
-        let iy = y + (size - r2) * 0.5 + size * 0.04;
-        GdipDrawArc(g, pen, ix, iy, r2, r2, 110.0, 235.0);
-
-        // Stem rising up and slightly right to top hook (iconic NetEase cloud-music silhouette)
-        let stem_pts = [
-            PointF {
-                x: x + size * 0.56,
-                y: y + size * 0.56,
-            },
-            PointF {
-                x: x + size * 0.45,
-                y: y + size * 0.23,
-            },
-            PointF {
-                x: x + size * 0.57,
-                y: y + size * 0.17,
-            },
-            PointF {
-                x: x + size * 0.65,
-                y: y + size * 0.25,
-            },
-        ];
-        GdipDrawLines(g, pen, stem_pts.as_ptr(), stem_pts.len() as i32);
-        GdipDeletePen(pen);
     }
 }
 
@@ -206,7 +243,9 @@ pub unsafe fn draw_music_spectrum(
     }
 }
 
-/// Draws the unmistakable WeChat green rounded icon with dual overlapping white chat bubbles.
+/// Draws pure floating WeChat dual-tone green speech bubbles (no box background,
+/// matching Daozai / modern tray style: deeper green back bubble + mint-green front bubble
+/// + dark eyes + bright red notification dot).
 pub unsafe fn draw_wechat_icon(
     g: *mut GpGraphics,
     x: f32,
@@ -216,144 +255,93 @@ pub unsafe fn draw_wechat_icon(
     pulse: f32,
     show_unread_dot: bool,
 ) {
-    let green = argb(alpha, 7, 193, 96); // WeChat official #07C160
-    let white = argb(alpha, 255, 255, 255);
-    fill_round_rect(g, x, y, size, size, size * 0.28, green);
+    let back_green = argb(alpha, 45, 198, 102);  // Rich WeChat green #2DC666
+    let front_green = argb(alpha, 140, 232, 164); // Soft mint green #8CE8A4
+    let eye_dark = argb(alpha, 22, 34, 26);
 
     // Back (larger) bubble — top-left
-    let bx = x + size * 0.15;
-    let by = y + size * 0.18;
-    let bw = size * 0.54;
-    let bh = size * 0.44;
-    fill_ellipse(g, bx, by, bw, bh, white);
+    let bx = x + size * 0.04;
+    let by = y + size * 0.14;
+    let bw = size * 0.64;
+    let bh = size * 0.52;
+    fill_ellipse(g, bx, by, bw, bh, back_green);
     // Back bubble tail (bottom-left)
     fill_poly(
         g,
         &[
-            PointF { x: bx + bw * 0.16, y: by + bh * 0.78 },
-            PointF { x: bx + bw * 0.04, y: by + bh * 1.12 },
+            PointF { x: bx + bw * 0.16, y: by + bh * 0.76 },
+            PointF { x: bx + bw * 0.05, y: by + bh * 1.15 },
             PointF { x: bx + bw * 0.42, y: by + bh * 0.92 },
         ],
-        white,
+        back_green,
     );
-    // Eyes on back bubble
-    let eye_d = (size * 0.068).max(1.2);
-    fill_ellipse(g, bx + bw * 0.28, by + bh * 0.34, eye_d, eye_d, green);
-    fill_ellipse(g, bx + bw * 0.60, by + bh * 0.34, eye_d, eye_d, green);
+    // Dark eyes on back bubble
+    let eye_d = (size * 0.095).max(1.5);
+    fill_ellipse(g, bx + bw * 0.27, by + bh * 0.34, eye_d, eye_d, eye_dark);
+    fill_ellipse(g, bx + bw * 0.59, by + bh * 0.34, eye_d, eye_d, eye_dark);
 
-    // Front (smaller) bubble — bottom-right, with green halo cutout for clean layering
+    // Front (smaller) mint-green bubble — bottom-right
     let fx = x + size * 0.38;
-    let fy = y + size * 0.41;
-    let fw = size * 0.47;
-    let fh = size * 0.39;
-    let pad = size * 0.045;
-    fill_ellipse(g, fx - pad, fy - pad, fw + pad * 2.0, fh + pad * 2.0, green);
-    fill_ellipse(g, fx, fy, fw, fh, white);
+    let fy = y + size * 0.40;
+    let fw = size * 0.56;
+    let fh = size * 0.46;
+    fill_ellipse(g, fx, fy, fw, fh, front_green);
     // Front bubble tail (bottom-right)
     fill_poly(
         g,
         &[
-            PointF { x: fx + fw * 0.58, y: fy + fh * 0.88 },
-            PointF { x: fx + fw * 0.95, y: fy + fh * 1.10 },
-            PointF { x: fx + fw * 0.84, y: fy + fh * 0.74 },
+            PointF { x: fx + fw * 0.56, y: fy + fh * 0.86 },
+            PointF { x: fx + fw * 0.93, y: fy + fh * 1.14 },
+            PointF { x: fx + fw * 0.84, y: fy + fh * 0.72 },
         ],
-        white,
+        front_green,
     );
-    // Eyes on front bubble
-    let eye2 = (size * 0.06).max(1.1);
-    fill_ellipse(g, fx + fw * 0.28, fy + fh * 0.36, eye2, eye2, green);
-    fill_ellipse(g, fx + fw * 0.60, fy + fh * 0.36, eye2, eye2, green);
+    // Dark eyes on front bubble
+    let eye2 = (size * 0.085).max(1.4);
+    fill_ellipse(g, fx + fw * 0.26, fy + fh * 0.36, eye2, eye2, eye_dark);
+    fill_ellipse(g, fx + fw * 0.58, fy + fh * 0.36, eye2, eye2, eye_dark);
 
-    // Subtle red notification dot on top-right corner when interrupting
+    // Red unread notification dot floating cleanly at top-right
     if show_unread_dot {
-        let dot_a = ((180.0 + 75.0 * pulse) * (alpha as f32 / 255.0)) as u8;
-        let ds = (size * 0.27).max(4.5);
+        let dot_a = ((195.0 + 60.0 * pulse) * (alpha as f32 / 255.0)) as u8;
+        let ds = (size * 0.30).max(5.0);
         fill_ellipse(
             g,
-            x + size - ds * 0.78,
-            y - ds * 0.12,
+            x + size - ds * 0.88,
+            y + size * 0.02,
             ds,
             ds,
-            argb(dot_a, 239, 68, 68),
+            argb(dot_a, 255, 59, 48),
         );
     }
 }
 
-/// Draws a crisp rounded Stock icon with upward trend polyline & arrowhead.
-pub unsafe fn draw_stock_icon(
-    g: *mut GpGraphics,
-    x: f32,
-    y: f32,
-    size: f32,
-    bg_color: u32,
-    alpha: u8,
-) {
-    fill_round_rect(g, x, y, size, size, size * 0.28, with_alpha(bg_color, alpha));
-    let pen = create_round_pen(argb(alpha, 255, 255, 255), (size * 0.095).max(1.3));
-    if !pen.is_null() {
-        let pts = [
-            PointF { x: x + size * 0.20, y: y + size * 0.68 },
-            PointF { x: x + size * 0.42, y: y + size * 0.46 },
-            PointF { x: x + size * 0.56, y: y + size * 0.58 },
-            PointF { x: x + size * 0.80, y: y + size * 0.30 },
-        ];
-        GdipDrawLines(g, pen, pts.as_ptr(), pts.len() as i32);
-        // Arrowhead at top-right
-        let head = [
-            PointF { x: x + size * 0.63, y: y + size * 0.30 },
-            PointF { x: x + size * 0.80, y: y + size * 0.30 },
-            PointF { x: x + size * 0.80, y: y + size * 0.47 },
-        ];
-        GdipDrawLines(g, pen, head.as_ptr(), head.len() as i32);
-        GdipDeletePen(pen);
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Draws Daozai-style 4-point AI sparkle star inside a rounded colored icon badge.
-pub unsafe fn draw_ai_sparkle_icon(
-    g: *mut GpGraphics,
-    x: f32,
-    y: f32,
-    size: f32,
-    bg_color: u32,
-    alpha: u8,
-) {
-    fill_round_rect(g, x, y, size, size, size * 0.28, with_alpha(bg_color, alpha));
-    let cx = x + size * 0.5;
-    let cy = y + size * 0.5;
-    let outer = size * 0.33;
-    let inner = size * 0.11;
-    let star = [
-        PointF { x: cx, y: cy - outer },
-        PointF { x: cx + inner, y: cy - inner },
-        PointF { x: cx + outer, y: cy },
-        PointF { x: cx + inner, y: cy + inner },
-        PointF { x: cx, y: cy + outer },
-        PointF { x: cx - inner, y: cy + inner },
-        PointF { x: cx - outer, y: cy },
-        PointF { x: cx - inner, y: cy - inner },
-    ];
-    fill_poly(g, &star, argb(alpha, 255, 255, 255));
-}
-
-/// Draws a crisp rounded Todo icon with white vector checkmark.
-pub unsafe fn draw_todo_icon(
-    g: *mut GpGraphics,
-    x: f32,
-    y: f32,
-    size: f32,
-    bg_color: u32,
-    alpha: u8,
-) {
-    fill_round_rect(g, x, y, size, size, size * 0.28, with_alpha(bg_color, alpha));
-    let pen = create_round_pen(argb(alpha, 255, 255, 255), (size * 0.105).max(1.4));
-    if !pen.is_null() {
-        let pts = [
-            PointF { x: x + size * 0.25, y: y + size * 0.52 },
-            PointF { x: x + size * 0.44, y: y + size * 0.70 },
-            PointF { x: x + size * 0.76, y: y + size * 0.33 },
-        ];
-        GdipDrawLines(g, pen, pts.as_ptr(), pts.len() as i32);
-        GdipDeletePen(pen);
+    #[test]
+    fn resolves_per_agent_brand_icons_accurately() {
+        assert_eq!(
+            resolve_ai_brand_icon(Some("Antigravity"), "Antigravity"),
+            BrandIcon::AiAntigravity
+        );
+        assert_eq!(
+            resolve_ai_brand_icon(Some("T3 Code"), "T3 Code"),
+            BrandIcon::AiT3Code
+        );
+        assert_eq!(
+            resolve_ai_brand_icon(Some("Cursor"), "Cursor"),
+            BrandIcon::AiCursor
+        );
+        assert_eq!(
+            resolve_ai_brand_icon(Some("Qoder CN IDE"), "Qoder"),
+            BrandIcon::AiQoder
+        );
+        assert_eq!(
+            resolve_ai_brand_icon(Some("DeepSeek Harness"), "DeepSeek"),
+            BrandIcon::AiDeepSeek
+        );
+        assert_eq!(resolve_ai_brand_icon(None, "CustomAI"), BrandIcon::AiDeepSeek);
     }
 }
