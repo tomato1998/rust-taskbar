@@ -2,20 +2,36 @@
 //! `cloudmusic.elog` decoding — inspired by `xiaotang-daozai`'s zero-SMTC approach.
 //!
 //! Reads `%LOCALAPPDATA%\NetEase\CloudMusic\cloudmusic.elog` read-only with ZERO
-//! WinRT/SMTC calls, ZERO process injection, and ZERO interference with NetEase's
-//! background track auto-advance. Provides exact `song_id`, instant play/pause state,
-//! and real-time progress sync when dragging the seek bar (`setPlayingPosition`).
+//! WinRT/SMTC calls and ZERO process injection. Also includes a silent, zero-flicker
+//! minimized-renderer un-throttling guard that lifts NetEase's Chromium renderer out of
+//! `IDLE_PRIORITY_CLASS` and Windows 11 EcoQoS (Efficiency Mode) so track auto-advance
+//! works instantaneously even when NetEase is minimized to the taskbar.
 
-use crate::win_util::{get_tick_ms, to_wide};
+use crate::win_util::{get_process_name, get_tick_ms, to_wide};
+use std::ffi::c_void;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::time::Instant;
-use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows_sys::Win32::System::ProcessStatus::K32EnumProcesses;
+use windows_sys::Win32::System::Threading::{
+    GetPriorityClass, OpenProcess, QueryFullProcessImageNameW, SetPriorityClass,
+    BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, GetWindowThreadProcessId, IsIconic,
+};
 
 const MAX_REPLAY_BYTES: u64 = 3 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 256 * 1024;
+const TRACK_END_IDLE_GRACE_MS: u64 = 8_000;
+const PROCESS_POWER_THROTTLING_INFO_CLASS: u32 = 4;
+const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
 
 #[derive(Debug, Clone)]
 pub struct NetEaseElogSnapshot {
@@ -48,6 +64,8 @@ struct ElogPlaybackState {
     ready: bool,
     last_counter: u64,
     observed_tick_ms: u64,
+    track_ended_at_ms: Option<u64>,
+    needs_unthrottle: bool,
 }
 
 impl ElogPlaybackState {
@@ -121,6 +139,30 @@ impl ElogPlaybackState {
             return;
         }
 
+        // Detect window minimize (`size_type:1`) so we can immediately lift Chromium's
+        // backgrounded renderer out of IDLE_PRIORITY_CLASS / Windows 11 Efficiency Mode.
+        if !replay && body.contains("OnSize ") && body.contains("size_type:1") {
+            self.needs_unthrottle = true;
+            return;
+        }
+
+        // Detect C++ DirectSound track completion (`audio_play_info.cpp: OnEnd:<songId>_..., error:0`)
+        // which fires BEFORE the JS renderer receives `native播放结束---`.
+        if let Some((_, end_rest)) = body.split_once("OnEnd:") {
+            if end_rest.contains("error:0") {
+                if !replay {
+                    self.needs_unthrottle = true;
+                }
+                if self.is_playing {
+                    self.base_pos_ms = self.position_at(event_tick_ms);
+                    self.observed_tick_ms = event_tick_ms;
+                    self.track_ended_at_ms = Some(event_tick_ms);
+                    self.last_counter = counter;
+                }
+            }
+            return;
+        }
+
         let Some((_, playing_body)) = body.split_once("【playing】,") else {
             return;
         };
@@ -142,6 +184,7 @@ impl ElogPlaybackState {
                         return;
                     }
                     self.apply_metadata(id, title, artist, dur_ms);
+                    self.track_ended_at_ms = None;
                     self.last_counter = counter;
                     self.observed_tick_ms = event_tick_ms;
                 }
@@ -169,6 +212,7 @@ impl ElogPlaybackState {
                     self.base_pos_ms = 0;
                     self.is_playing = true;
                     self.ready = true;
+                    self.track_ended_at_ms = None;
                     self.last_counter = counter;
                     self.observed_tick_ms = event_tick_ms;
                 }
@@ -182,6 +226,7 @@ impl ElogPlaybackState {
             {
                 self.base_pos_ms = (secs * 1000.0).round() as i64;
                 self.ready = true;
+                self.track_ended_at_ms = None;
                 self.last_counter = counter;
                 self.observed_tick_ms = event_tick_ms;
             }
@@ -196,6 +241,9 @@ impl ElogPlaybackState {
                 self.base_pos_ms = self.position_at(event_tick_ms);
                 self.is_playing = status == 1;
                 self.ready = true;
+                if status == 1 {
+                    self.track_ended_at_ms = None;
+                }
                 self.last_counter = counter;
                 self.observed_tick_ms = event_tick_ms;
             }
@@ -207,13 +255,22 @@ impl ElogPlaybackState {
         if !self.ready {
             return None;
         }
+        let ended_idle = self
+            .track_ended_at_ms
+            .is_some_and(|t| now_tick_ms.saturating_sub(t) >= TRACK_END_IDLE_GRACE_MS);
+        let effective_playing = self.is_playing && !ended_idle;
+        let effective_pos = if let Some(ended_at) = self.track_ended_at_ms {
+            self.position_at(ended_at)
+        } else {
+            self.position_at(now_tick_ms)
+        };
         Some(NetEaseElogSnapshot {
             song_id,
             title: self.title.clone(),
             artist: self.artist.clone(),
             duration_ms: self.duration_ms,
-            position_ms: self.position_at(now_tick_ms),
-            is_playing: self.is_playing,
+            position_ms: effective_pos,
+            is_playing: effective_playing,
             sampled_at: Instant::now(),
         })
     }
@@ -267,9 +324,15 @@ impl NetEaseElogReader {
         *self = Self::default();
     }
 
+    /// Returns `true` (and clears the flag) if a minimize or track-end event was just observed,
+    /// signalling that NetEase's Chromium renderer should be un-throttled immediately.
+    pub fn take_needs_unthrottle(&mut self) -> bool {
+        std::mem::take(&mut self.state.needs_unthrottle)
+    }
+
     /// Polls `%LOCALAPPDATA%\NetEase\CloudMusic\cloudmusic.elog` incrementally.
     pub fn poll(&mut self) -> Option<NetEaseElogSnapshot> {
-        let pid = find_netease_main_pid()?;
+        let (_, pid) = find_netease_window_and_pid()?;
         let path = resolve_elog_path()?;
         self.read_from_path(&path, pid, get_tick_ms())
     }
@@ -366,17 +429,171 @@ fn resolve_elog_path() -> Option<PathBuf> {
     p2.exists().then_some(p2)
 }
 
-fn find_netease_main_pid() -> Option<u32> {
-    let cls = to_wide("OrpheusBrowserHost");
+/// Fast O(1) lookup for NetEase Cloud Music's main window (`OrpheusBrowserHost`, with tray `icon`
+/// fallback) and owning PID — works whether visible, minimized to taskbar, or hidden in system tray.
+pub fn find_netease_window_and_pid() -> Option<(HWND, u32)> {
     unsafe {
+        let cls = to_wide("OrpheusBrowserHost");
         let hwnd = FindWindowW(cls.as_ptr(), ptr::null());
-        if hwnd.is_null() {
-            return None;
+        if !hwnd.is_null() {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != 0 {
+                return Some((hwnd, pid));
+            }
         }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        (pid != 0).then_some(pid)
+        let tray_cls = to_wide("icon");
+        let tray_hwnd = FindWindowW(tray_cls.as_ptr(), ptr::null());
+        if !tray_hwnd.is_null() {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(tray_hwnd, &mut pid);
+            if pid != 0
+                && get_process_name(pid)
+                    .is_some_and(|name| name.eq_ignore_ascii_case("cloudmusic"))
+            {
+                return Some((tray_hwnd, pid));
+            }
+        }
+        None
     }
+}
+
+/// Returns `true` when NetEase's main window (`OrpheusBrowserHost`) is currently minimized.
+pub fn is_netease_minimized() -> bool {
+    find_netease_window_and_pid().is_some_and(|(hwnd, _)| unsafe { IsIconic(hwnd) != 0 })
+}
+
+#[repr(C)]
+struct ProcessPowerThrottlingState {
+    version: u32,
+    control_mask: u32,
+    state_mask: u32,
+}
+
+type GetProcessInformationFn =
+    unsafe extern "system" fn(HANDLE, u32, *mut c_void, u32) -> i32;
+type SetProcessInformationFn =
+    unsafe extern "system" fn(HANDLE, u32, *const c_void, u32) -> i32;
+
+/// Lifts any `cloudmusic.exe` subprocess (especially Chromium's `--type=renderer`) out of
+/// `IDLE_PRIORITY_CLASS` / `BELOW_NORMAL_PRIORITY_CLASS` and explicitly disables Windows 11
+/// EcoQoS (Efficiency Mode) so NetEase 3.x never stalls for minutes on `OnEnd` when minimized.
+///
+/// Zero window manipulation, zero focus stealing, zero UI flicker, and idempotent when already
+/// un-throttled. Returns the number of `cloudmusic.exe` processes updated.
+pub fn unthrottle_netease_processes() -> usize {
+    let mut pids = [0u32; 1024];
+    let mut bytes_returned = 0u32;
+    let ok = unsafe {
+        K32EnumProcesses(
+            pids.as_mut_ptr(),
+            (pids.len() * std::mem::size_of::<u32>()) as u32,
+            &mut bytes_returned,
+        )
+    };
+    if ok == 0 || bytes_returned == 0 {
+        return 0;
+    }
+
+    let (get_proc_info, set_proc_info) = unsafe {
+        let k32_name = to_wide("kernel32.dll");
+        let k32 = GetModuleHandleW(k32_name.as_ptr());
+        if k32.is_null() {
+            (None, None)
+        } else {
+            let g = GetProcAddress(k32, c"GetProcessInformation".as_ptr() as *const u8)
+                .map(|f| std::mem::transmute::<_, GetProcessInformationFn>(f));
+            let s = GetProcAddress(k32, c"SetProcessInformation".as_ptr() as *const u8)
+                .map(|f| std::mem::transmute::<_, SetProcessInformationFn>(f));
+            (g, s)
+        }
+    };
+
+    let count = (bytes_returned as usize / std::mem::size_of::<u32>()).min(pids.len());
+    let mut updated = 0usize;
+    let mut path_buf = [0u16; 512];
+
+    for &pid in &pids[..count] {
+        if pid == 0 {
+            continue;
+        }
+        unsafe {
+            let h = OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION,
+                0,
+                pid,
+            );
+            if h.is_null() {
+                continue;
+            }
+
+            let mut len = path_buf.len() as u32;
+            let is_netease = QueryFullProcessImageNameW(h, 0, path_buf.as_mut_ptr(), &mut len) != 0
+                && len > 0
+                && {
+                    let full = String::from_utf16_lossy(&path_buf[..len as usize]);
+                    full.rsplit('\\')
+                        .next()
+                        .is_some_and(|exe| exe.eq_ignore_ascii_case("cloudmusic.exe"))
+                };
+
+            if is_netease {
+                let mut touched = false;
+                let prio = GetPriorityClass(h);
+                if (prio == IDLE_PRIORITY_CLASS || prio == BELOW_NORMAL_PRIORITY_CLASS)
+                    && SetPriorityClass(h, NORMAL_PRIORITY_CLASS) != 0
+                {
+                    touched = true;
+                }
+
+                if let Some(set_fn) = set_proc_info {
+                    let mut need_eco_disable = true;
+                    if let Some(get_fn) = get_proc_info {
+                        let mut cur = ProcessPowerThrottlingState {
+                            version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                            control_mask: 0,
+                            state_mask: 0,
+                        };
+                        if get_fn(
+                            h,
+                            PROCESS_POWER_THROTTLING_INFO_CLASS,
+                            &mut cur as *mut _ as *mut c_void,
+                            std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+                        ) != 0
+                            && (cur.control_mask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED) != 0
+                            && (cur.state_mask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED) == 0
+                        {
+                            need_eco_disable = false;
+                        }
+                    }
+                    if need_eco_disable {
+                        let disable = ProcessPowerThrottlingState {
+                            version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                            control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                            state_mask: 0,
+                        };
+                        if set_fn(
+                            h,
+                            PROCESS_POWER_THROTTLING_INFO_CLASS,
+                            &disable as *const _ as *const c_void,
+                            std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+                        ) != 0
+                        {
+                            touched = true;
+                        }
+                    }
+                }
+
+                if touched {
+                    updated += 1;
+                }
+            }
+
+            CloseHandle(h);
+        }
+    }
+
+    updated
 }
 
 #[cfg(test)]
@@ -393,6 +610,10 @@ mod tests {
 
     fn elog_line(pid: u32, counter: u64, body: &str) -> String {
         format!("[{pid}:100:1231/161212:{counter}:INFO:app.cpp(1231)] [2026-12-31 16:12:12] 【playing】,{body}\n")
+    }
+
+    fn raw_elog_line(pid: u32, counter: u64, src: &str, msg: &str) -> String {
+        format!("[{pid}:100:1231/161212:{counter}:INFO:{src}] {msg}\n")
     }
 
     #[test]
@@ -439,5 +660,59 @@ mod tests {
         let snap3 = reader.state.snapshot(120_000).unwrap();
         assert!(!snap3.is_playing);
         assert_eq!(snap3.position_ms, 35_552);
+    }
+
+    #[test]
+    fn elog_detects_minimize_and_on_end_unthrottle_and_recovers_on_next_track() {
+        let mut reader = NetEaseElogReader {
+            pid: 41012,
+            ..Default::default()
+        };
+        let start = encode_elog(&elog_line(
+            41012,
+            200_000,
+            "\"native播放资源load完成，开始播放\",{\"songId\":\"2526628\"}",
+        ));
+        reader.ingest_bytes(&start, 200_000, false);
+        assert!(!reader.take_needs_unthrottle());
+        assert!(reader.state.snapshot(205_000).unwrap().is_playing);
+
+        // Minimize window -> immediately flags un-throttle needed
+        let min_line = encode_elog(&raw_elog_line(
+            41012,
+            206_000,
+            "browser_host_placement.cpp(70)",
+            "OnSize cx:237, cy:39, size_type:1",
+        ));
+        reader.ingest_bytes(&min_line, 206_000, false);
+        assert!(reader.take_needs_unthrottle());
+        assert!(!reader.take_needs_unthrottle());
+
+        // Track finishes -> flags un-throttle, freezes position, hides only after 8s grace
+        let end_line = encode_elog(&raw_elog_line(
+            41012,
+            210_000,
+            "audio_play_info.cpp(97)",
+            "OnEnd:2526628_Z4YPX2, error:0. err_code:0, acitve error:0",
+        ));
+        reader.ingest_bytes(&end_line, 210_000, false);
+        assert!(reader.take_needs_unthrottle());
+        let during_transition = reader.state.snapshot(212_000).unwrap();
+        assert!(during_transition.is_playing);
+        assert_eq!(during_transition.position_ms, 10_000);
+        let after_grace = reader.state.snapshot(219_000).unwrap();
+        assert!(!after_grace.is_playing);
+
+        // Next track loads -> resumes playing cleanly from 0ms
+        let next_line = encode_elog(&elog_line(
+            41012,
+            220_000,
+            "\"native播放资源load完成，开始播放\",{\"songId\":\"3437729507\"}",
+        ));
+        reader.ingest_bytes(&next_line, 220_000, false);
+        let next_snap = reader.state.snapshot(221_500).unwrap();
+        assert_eq!(next_snap.song_id, 3437729507);
+        assert!(next_snap.is_playing);
+        assert_eq!(next_snap.position_ms, 1_500);
     }
 }

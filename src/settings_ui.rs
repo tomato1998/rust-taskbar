@@ -698,7 +698,7 @@ unsafe fn build_tab2_lyrics(st: &mut SettingsState, hinst: HINSTANCE) {
     c.push(create_label(
         st.hwnd,
         hinst,
-        "• 参考岛仔方案：采用网易云原生增量日志 (cloudmusic.elog) + 严格零 SMTC 隔离，绝不干扰后台自动切歌，且支持拖动进度条实时秒级同步与精确 songId 歌词匹配。\r\n• 歌词自动调用网易云完整接口（LRC + [offset] + YRC 逐字兜底）并缓存到本地，下次播放秒加载。\r\n• 若某首歌歌词匹配异常，可点击下方按钮清空本地缓存重新拉取。",
+        "• 参考岛仔方案：采用网易云原生增量日志 (cloudmusic.elog) + 严格零 SMTC 隔离，支持拖动进度条实时秒级同步与精确 songId 歌词匹配。\r\n• 内置网易云最小化切歌防冻结守护：自动解除 Windows 11 效率模式与 IDLE 优先级限频（零弹窗、不抢焦点），彻底解决最小化后无法自动切下一首。\r\n• 歌词自动调用网易云完整接口（LRC + [offset] + YRC 逐字兜底）并缓存到本地；若某首歌歌词异常，可清空缓存重新拉取。",
         x,
         334,
         565,
@@ -1396,7 +1396,7 @@ unsafe fn paint_fluent_chrome(st: &SettingsState, hdc: HDC, rc: &RECT) {
     );
     gp_draw_text(
         g,
-        "v0.4.2 · 任务栏信息条",
+        "v0.4.3 · 任务栏信息条",
         18.0 * s,
         44.0 * s,
         164.0 * s,

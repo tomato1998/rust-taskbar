@@ -2,9 +2,9 @@ use crate::audio_session;
 use crate::config::{AppConfig, ModuleDisplayMode};
 use crate::http_client::{http_get_utf8, url_encode};
 use crate::model::{DisplayItem, InterruptEvent, ModuleId, ModuleSnapshot, StateHub, TextSpan};
-use crate::netease_elog::NetEaseElogReader;
+use crate::netease_elog::{self, NetEaseElogReader};
 use crate::smtc;
-use crate::win_util::{find_process_window_title_any, get_tick_ms, has_process_window};
+use crate::win_util::{find_process_window_title_any, get_tick_ms};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -55,6 +55,8 @@ pub fn spawn_lyrics_collector(
         let mut last_loop_instant = Instant::now();
         let mut last_netease_sound_at: Option<Instant> = None;
         let mut elog_reader = NetEaseElogReader::default();
+        let mut last_unthrottle_check = Instant::now() - Duration::from_secs(10);
+        let mut delayed_unthrottle_at: Option<Instant> = None;
 
         while !stop.load(Ordering::Relaxed) {
             let loop_dt_ms = last_loop_instant.elapsed().as_millis() as i64;
@@ -89,6 +91,26 @@ pub fn spawn_lyrics_collector(
                     &mut elog_reader,
                     &mut last_netease_sound_at,
                 );
+
+                // Keep NetEase's Chromium renderer out of IDLE_PRIORITY_CLASS + Windows 11
+                // Efficiency Mode (EcoQoS) so minimized playback auto-advances in <1s!
+                let urgent_unthrottle = elog_reader.take_needs_unthrottle();
+                let netease_active = cached_media.as_ref().is_some_and(|m| m.is_netease);
+                if urgent_unthrottle {
+                    let _ = netease_elog::unthrottle_netease_processes();
+                    last_unthrottle_check = Instant::now();
+                    // Chromium may apply SetProcessBackgrounded(true) ~200-500ms after OnSize(1)
+                    delayed_unthrottle_at = Some(Instant::now() + Duration::from_millis(750));
+                } else if delayed_unthrottle_at.is_some_and(|t| Instant::now() >= t) {
+                    let _ = netease_elog::unthrottle_netease_processes();
+                    last_unthrottle_check = Instant::now();
+                    delayed_unthrottle_at = None;
+                } else if last_unthrottle_check.elapsed() >= Duration::from_millis(2500)
+                    && (netease_active || netease_elog::is_netease_minimized())
+                {
+                    let _ = netease_elog::unthrottle_netease_processes();
+                    last_unthrottle_check = Instant::now();
+                }
             }
 
             if let Some(ref media) = cached_media {
@@ -223,11 +245,10 @@ fn poll_media_state(
     last_netease_sound_at: &mut Option<Instant>,
 ) -> Option<MediaState> {
     // 1. STRICT ZERO-SMTC isolation for NetEase Cloud Music (`cloudmusic.exe`):
-    //    - Primary: Daozai-style native incremental `cloudmusic.elog` decoding!
-    //      Gives exact `song_id`, instant play/pause state, AND real-time seek sync (`setPlayingPosition`)
-    //      with ZERO SMTC/WinRT calls so background auto-advance is 100% untouched!
+    //    - Primary: O(1) `FindWindowW("OrpheusBrowserHost")` + native incremental `cloudmusic.elog`
+    //      decoding (exact `song_id`, instant play/pause, real-time seek sync, ZERO SMTC calls).
     //    - Fallback: passive kernel `GetWindowTextW` + WASAPI peak meter (still ZERO SMTC).
-    if has_process_window("cloudmusic") {
+    if netease_elog::find_netease_window_and_pid().is_some() {
         smtc::release_thread_cache();
         if let Some(elog) = elog_reader.poll() {
             let (mut title, mut artist) = (elog.title, elog.artist);

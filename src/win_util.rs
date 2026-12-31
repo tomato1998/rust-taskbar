@@ -282,6 +282,7 @@ pub fn find_process_window_title_any(proc_name_exact: &str) -> Option<String> {
 
 /// Passively checks whether any top-level window belongs to `proc_name_exact`
 /// (including hidden / minimized / untitled windows), with zero cross-process messages.
+#[allow(dead_code)]
 pub fn has_process_window(proc_name_exact: &str) -> bool {
     struct Ctx {
         needle: String,

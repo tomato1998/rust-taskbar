@@ -61,7 +61,7 @@
 ### 五大信息模块与官方品牌图标
 1. **网易云歌词（官方网易云红标 + 岛仔同款 5 柱动态频谱）**
    - 参考 [岛仔 Daozai](https://github.com/Renly1994/xiaotang-daozai) 原生增量日志方案，只读解码 `%LOCALAPPDATA%\NetEase\CloudMusic\cloudmusic.elog` + **严格零 SMTC 隔离**；
-   - **绝不干扰网易云后台自动切下一首**，同时支持**拖动进度条实时秒级同步**、播放/暂停即时响应、精确 `songId` 匹配完整 LRC（支持 `[offset]` 与 `mm:ss:xx`）及 YRC 逐字歌词。
+   - **内置网易云最小化防冻结守护**：自动将网易云 Chromium 渲染子进程从 `IDLE_PRIORITY_CLASS` 与 Windows 11 效率模式（EcoQoS）解除限频（零弹窗、不抢焦点），彻底解决网易云最小化时切歌卡死 1~8 分钟的问题；同时支持**拖动进度条实时秒级同步**、播放/暂停即时响应、精确 `songId` 匹配完整 LRC（支持 `[offset]` 与 `mm:ss:xx`）及 YRC 逐字歌词。
 2. **股票行情（官方同花顺图标）**
    - 支持 A 股 / 港股 / 美股自选股（腾讯行情主源 + 东方财富备源）；
    - 支持**逐股独立配置**时间窗口（秒）波动预警、日涨跌幅预警与价格上下限预警；
@@ -85,13 +85,13 @@
 前往 [**GitHub Releases**](https://github.com/tomato1998/rust-taskbar/releases/latest) 下载最新版本：
 
 ### 方式 1：安装/卸载程序（推荐）
-下载并运行 `RustTaskbar-Setup-0.4.2-x64.exe`：
+下载并运行 `RustTaskbar-Setup-0.4.3-x64.exe`：
 - 安装向导内可直接勾选 **开机自动启动**；
 - 覆盖升级自动关闭旧实例并平滑迁移配置；
 - 卸载时自动清理开机启动项。
 
 ### 方式 2：便携版（免安装）
-下载并解压 `RustTaskbar-0.4.2-portable-x64.zip` 后直接运行 `rust-taskbar.exe`。在同目录放置 `config.toml` 将自动启用便携模式。
+下载并解压 `RustTaskbar-0.4.3-portable-x64.zip` 后直接运行 `rust-taskbar.exe`。在同目录放置 `config.toml` 将自动启用便携模式。
 
 ### 方式 3：从源码编译与打包
 
