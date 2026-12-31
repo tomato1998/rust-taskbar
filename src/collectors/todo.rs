@@ -29,6 +29,10 @@ pub enum TodoRepeat {
     Weekdays,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TodoItem {
     pub id: String,
@@ -40,6 +44,12 @@ pub struct TodoItem {
     pub priority: TodoPriority,
     #[serde(default)]
     pub repeat: TodoRepeat,
+    /// Show in persistent taskbar / click flyout list ("常驻展示").
+    #[serde(default = "default_true")]
+    pub pin_persistent: bool,
+    /// Fire a timed notification when approaching/reaching `due_at` ("通知事项").
+    #[serde(default = "default_true")]
+    pub notify_on_due: bool,
     #[serde(default)]
     pub done: bool,
     #[serde(default)]
@@ -55,6 +65,10 @@ pub struct TodoInput {
     pub priority: TodoPriority,
     #[serde(default)]
     pub repeat: TodoRepeat,
+    #[serde(default = "default_true")]
+    pub pin_persistent: bool,
+    #[serde(default = "default_true")]
+    pub notify_on_due: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -110,6 +124,8 @@ impl TodoStore {
             due_at: input.due_at.trim().to_string(),
             priority: input.priority,
             repeat: input.repeat,
+            pin_persistent: input.pin_persistent,
+            notify_on_due: input.notify_on_due,
             done: false,
             snoozed_until_epoch: 0,
         };
@@ -209,7 +225,7 @@ impl TodoStore {
         let mut triggered = false;
         let list = self.list_all();
         for item in &list {
-            if item.done || item.due_at.trim().is_empty() {
+            if item.done || !item.notify_on_due || item.due_at.trim().is_empty() {
                 continue;
             }
             if item.snoozed_until_epoch > now_ep {
@@ -290,15 +306,19 @@ impl TodoStore {
         if !show_completed {
             list.retain(|t| !t.done);
         }
-        // In EventOnly mode, only surface todos that actually need reminding right now
+        // Persistent taskbar view ONLY surfaces items marked `pin_persistent` (常驻展示).
+        // Items with only `notify_on_due` stay hidden until their due reminder notification fires!
         if event_only {
             list.retain(|t| {
                 !t.done
+                    && t.notify_on_due
                     && t.snoozed_until_epoch <= now_ep
                     && (is_due_now(&t.due_at, now_tuple)
                         || (remind_before > 0
                             && is_within_remind_window(&t.due_at, now_tuple, remind_before)))
             });
+        } else {
+            list.retain(|t| t.pin_persistent);
         }
 
         // Due items first, then high priority, then earliest due_at

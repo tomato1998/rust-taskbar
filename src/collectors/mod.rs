@@ -11,6 +11,7 @@ use ai_tasks::AiHookStore;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
+use stock::StockQuoteStore;
 use todo::TodoStore;
 use wechat::WeChatStore;
 
@@ -18,6 +19,7 @@ pub struct CollectorRuntime {
     pub hub: Arc<StateHub>,
     pub cfg: Arc<RwLock<AppConfig>>,
     pub ai_hooks: Arc<AiHookStore>,
+    pub stock_store: Arc<StockQuoteStore>,
     pub wechat_store: Arc<WeChatStore>,
     pub todo_store: Arc<TodoStore>,
     stop: Arc<AtomicBool>,
@@ -34,6 +36,7 @@ impl CollectorRuntime {
         let cfg = Arc::new(RwLock::new(initial_cfg.clone()));
         let stop = Arc::new(AtomicBool::new(false));
         let ai_hooks = Arc::new(AiHookStore::new(cfg.clone()));
+        let stock_store = Arc::new(StockQuoteStore::new());
         let wechat_store = Arc::new(WeChatStore::new(cfg.clone()));
         let todo_store = Arc::new(TodoStore::load_or_create(
             data_dir.join("todos.toml"),
@@ -54,6 +57,7 @@ impl CollectorRuntime {
             stock::spawn_stock_collector(
                 cfg.clone(),
                 hub.clone(),
+                stock_store.clone(),
                 stop.clone(),
                 on_data_updated.clone(),
             ),
@@ -95,6 +99,7 @@ impl CollectorRuntime {
             hub,
             cfg,
             ai_hooks,
+            stock_store,
             wechat_store,
             todo_store,
             stop,
@@ -106,6 +111,7 @@ impl CollectorRuntime {
         if let Ok(mut guard) = self.cfg.write() {
             *guard = new_cfg;
         }
+        self.stock_store.request_immediate_refresh();
         self.todo_store.refresh_snapshot(&self.hub);
         self.wechat_store.refresh_snapshot(&self.hub);
     }

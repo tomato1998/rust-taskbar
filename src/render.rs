@@ -251,27 +251,6 @@ impl BarRenderer {
                 if !path.is_null() {
                     GdipDeletePath(path);
                 }
-            } else if is_interrupt {
-                let f = &frames[0];
-                let bar_a = (150.0 + 100.0 * f.pulse_phase) as u8;
-                let mut br: *mut GpSolidFill = ptr::null_mut();
-                GdipCreateSolidFill(with_alpha(f.badge_color, bar_a), &mut br);
-                let p = create_rounded_rect_path(
-                    8.0 * s,
-                    hf - 2.6 * s,
-                    wf - 16.0 * s,
-                    2.2 * s,
-                    1.1 * s,
-                );
-                if !p.is_null() && !br.is_null() {
-                    GdipFillPath(g, br as *mut GpBrush, p);
-                }
-                if !br.is_null() {
-                    GdipDeleteBrush(br as *mut GpBrush);
-                }
-                if !p.is_null() {
-                    GdipDeletePath(p);
-                }
             }
 
             // Reuse cached GDI+ string formats & fonts across frames (zero per-frame alloc)

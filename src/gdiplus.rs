@@ -26,6 +26,7 @@ pub const TEXT_RENDERING_HINT_ANTI_ALIAS: i32 = 4;
 pub const UNIT_PIXEL: i32 = 2;
 pub const STRING_ALIGNMENT_NEAR: i32 = 0;
 pub const STRING_ALIGNMENT_CENTER: i32 = 1;
+pub const STRING_ALIGNMENT_FAR: i32 = 2;
 pub const FILL_MODE_ALTERNATE: i32 = 0;
 pub const FONT_STYLE_REGULAR: i32 = 0;
 pub const FONT_STYLE_BOLD: i32 = 1;

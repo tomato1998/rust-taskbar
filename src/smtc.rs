@@ -101,16 +101,6 @@ pub struct SmtcSessionSnapshot {
     pub position_ms: i64,
 }
 
-/// Ensures WinRT is initialized on the calling thread (safe to call repeatedly).
-pub fn init_thread_winrt() {
-    if let Some(api) = combase() {
-        // RO_INIT_MULTITHREADED = 1
-        unsafe {
-            let _ = (api.ro_init)(1);
-        }
-    }
-}
-
 /// Releases the cached per-thread SessionManager (call on thread exit).
 pub fn release_thread_cache() {
     CACHED_MGR.with(|cell| {

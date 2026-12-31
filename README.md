@@ -28,10 +28,10 @@ An ultra-lightweight modular Windows 11 taskbar ticker & status bar written in p
 ## 安装与运行
 
 ### 方式 1：安装/卸载程序（推荐）
-运行安装包 `dist\RustTaskbar-Setup-0.2.2-x64.exe`（支持安装向导内直接勾选 **开机自动启动**，覆盖升级自动关闭旧实例，卸载时自动清理开机自启项）。
+运行安装包 `dist\RustTaskbar-Setup-0.3.0-x64.exe`（支持安装向导内直接勾选 **开机自动启动**，覆盖升级自动关闭旧实例，卸载时自动清理开机自启项）。
 
 ### 方式 2：便携版（免安装）
-解压 `dist\RustTaskbar-0.2.2-portable-x64.zip` 后运行 `rust-taskbar.exe`。在同目录放置 `config.toml` 将自动启用便携模式；在设置中心可随时勾选/取消 **随 Windows 开机自动启动**。
+解压 `dist\RustTaskbar-0.3.0-portable-x64.zip` 后运行 `rust-taskbar.exe`。在同目录放置 `config.toml` 将自动启用便携模式；在设置中心可随时勾选/取消 **随 Windows 开机自动启动**。
 
 ### 方式 3：从源码编译与打包
 
@@ -85,7 +85,7 @@ Invoke-RestMethod -Method Get -Uri "http://127.0.0.1:17329/api/status"
 | :--- | :--- |
 | 鼠标滚轮 | 手动切换上/下一个模块 |
 | 鼠标中键 | 暂停/恢复轮播（固定当前模块） |
-| 鼠标左键 | 歌词：播放/暂停；股票：切下一只；AI：置前对应工具；微信：置前微信并清未读；待办：打开待办管理 |
+| 鼠标左键 | 展开/收起上方悬浮总览弹窗（展示所有折叠常驻信息并立刻刷新股票涨跌）；通知态时微信/AI 直达对应窗口 |
 | `Alt` + 左键拖拽 | 在任务栏内水平拖动位置 |
 | 右边缘左键拖拽 | 实时调整显示条宽度 |
 | 鼠标右键 | 打开精简快捷菜单（打开设置 / 重新启动 / 退出） |

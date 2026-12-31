@@ -242,7 +242,7 @@ impl Default for LyricsModuleConfig {
         Self {
             playback: ModulePlaybackConfig {
                 order: 1,
-                priority: 50,
+                priority: 90,
                 display_mode: ModuleDisplayMode::AlwaysWhenActive,
                 notify_secs: 10,
                 dwell_secs: 15,
@@ -260,24 +260,66 @@ impl Default for LyricsModuleConfig {
     }
 }
 
+/// Per-stock monitoring & volatility alert rule.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StockWatchItem {
+    pub symbol: String,
+    pub alias: String,
+    pub enabled: bool,
+    pub alert_enabled: bool,
+    /// Sliding time window in seconds (e.g. 60s or 180s) for intra-window volatility alerts.
+    pub alert_window_secs: u32,
+    /// Trigger alert when price % swings >= this value inside `alert_window_secs` (0 = disabled).
+    pub alert_delta_pct: f64,
+    /// Trigger alert when daily |change_pct| >= this value (0 = disabled).
+    pub alert_abs_pct: f64,
+    /// Trigger alert when price >= this value (0 = disabled).
+    pub alert_price_high: f64,
+    /// Trigger alert when price <= this value (0 = disabled).
+    pub alert_price_low: f64,
+}
+
+impl Default for StockWatchItem {
+    fn default() -> Self {
+        Self {
+            symbol: String::new(),
+            alias: String::new(),
+            enabled: true,
+            alert_enabled: true,
+            alert_window_secs: 120,
+            alert_delta_pct: 0.6,
+            alert_abs_pct: 2.5,
+            alert_price_high: 0.0,
+            alert_price_low: 0.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StockModuleConfig {
     #[serde(flatten)]
     pub playback: ModulePlaybackConfig,
+    /// Per-stock monitoring rules (symbol, alias, sliding-window volatility & price alerts).
+    pub watch_list: Vec<StockWatchItem>,
+    /// Legacy symbol list kept synced for backwards compatibility.
     pub symbols: Vec<String>,
+    /// Legacy alias map kept synced for backwards compatibility.
     pub aliases: BTreeMap<String, String>,
     pub color_scheme: StockColorScheme,
     pub refresh_secs: u32,
     /// Maximum number of stocks shown side-by-side per static batch before swapping to the next batch.
     pub display_batch_size: usize,
-    /// Periodic ticker broadcast interval in seconds (default 180s = 3 minutes; 0 = alert-only).
+    /// Hide stocks whose market (A-share / HK / US) is currently closed during persistent taskbar display.
+    pub hide_when_market_closed: bool,
+    /// Optional periodic broadcast interval (0 = disabled; persistent display shows open markets when no music plays).
     pub periodic_interval_secs: u32,
-    /// Trigger volatility alert when |daily change_pct| >= threshold (e.g. 2.0%). 0 = disabled.
+    /// Fallback daily abs% threshold for legacy configs.
     pub alert_abs_pct: f64,
-    /// Trigger volatility alert when short-term delta since last sample >= threshold (e.g. 0.5%).
+    /// Fallback short-term delta% threshold for legacy configs.
     pub alert_delta_pct: f64,
-    /// Optional subset of symbols monitored for volatility alerts (empty = monitor all symbols).
+    /// Legacy watched alert symbols list.
     pub alert_symbols: Vec<String>,
     /// Independent font family for stock ticker (empty = inherit global font).
     pub font_family: String,
@@ -295,16 +337,52 @@ pub struct StockModuleConfig {
 
 impl Default for StockModuleConfig {
     fn default() -> Self {
+        let watch_list = vec![
+            StockWatchItem {
+                symbol: "sh000001".to_string(),
+                alias: "上证".to_string(),
+                alert_window_secs: 180,
+                alert_delta_pct: 0.5,
+                alert_abs_pct: 1.5,
+                ..Default::default()
+            },
+            StockWatchItem {
+                symbol: "sz399001".to_string(),
+                alias: "深证".to_string(),
+                alert_window_secs: 180,
+                alert_delta_pct: 0.6,
+                alert_abs_pct: 2.0,
+                ..Default::default()
+            },
+            StockWatchItem {
+                symbol: "hk00700".to_string(),
+                alias: "腾讯".to_string(),
+                alert_window_secs: 120,
+                alert_delta_pct: 0.8,
+                alert_abs_pct: 2.5,
+                ..Default::default()
+            },
+            StockWatchItem {
+                symbol: "usNVDA".to_string(),
+                alias: "英伟达".to_string(),
+                alert_window_secs: 120,
+                alert_delta_pct: 1.0,
+                alert_abs_pct: 3.0,
+                ..Default::default()
+            },
+        ];
         let mut aliases = BTreeMap::new();
-        aliases.insert("sh000001".to_string(), "上证".to_string());
-        aliases.insert("sz399001".to_string(), "深证".to_string());
-        aliases.insert("hk00700".to_string(), "腾讯".to_string());
-        aliases.insert("usNVDA".to_string(), "英伟达".to_string());
+        for w in &watch_list {
+            if !w.alias.is_empty() {
+                aliases.insert(w.symbol.clone(), w.alias.clone());
+            }
+        }
+        let symbols: Vec<String> = watch_list.iter().map(|w| w.symbol.clone()).collect();
         Self {
             playback: ModulePlaybackConfig {
                 order: 2,
                 priority: 70,
-                display_mode: ModuleDisplayMode::EventOnly,
+                display_mode: ModuleDisplayMode::AlwaysWhenActive,
                 notify_secs: 15,
                 dwell_secs: 12,
                 scroll_style: ScrollStyle::StaticEllipsis,
@@ -317,17 +395,14 @@ impl Default for StockModuleConfig {
                 interrupt_secs: 15,
                 ..Default::default()
             },
-            symbols: vec![
-                "sh000001".to_string(),
-                "sz399001".to_string(),
-                "hk00700".to_string(),
-                "usNVDA".to_string(),
-            ],
+            watch_list,
+            symbols,
             aliases,
             color_scheme: StockColorScheme::Cn,
             refresh_secs: 10,
             display_batch_size: 2,
-            periodic_interval_secs: 180,
+            hide_when_market_closed: true,
+            periodic_interval_secs: 0,
             alert_abs_pct: 2.0,
             alert_delta_pct: 0.5,
             alert_symbols: Vec::new(),
@@ -337,6 +412,58 @@ impl Default for StockModuleConfig {
             down_color: "#047857".to_string(),
             flat_color: "#475569".to_string(),
             name_color: String::new(),
+        }
+    }
+}
+
+impl StockModuleConfig {
+    /// Ensures `watch_list` is populated from legacy `symbols`/`aliases` when needed and keeps them synced.
+    pub fn sync_watch_list(&mut self) {
+        if self.watch_list.is_empty() && !self.symbols.is_empty() {
+            for sym in &self.symbols {
+                let s = sym.trim();
+                if s.is_empty() {
+                    continue;
+                }
+                let watch_alert = self.alert_symbols.is_empty()
+                    || self
+                        .alert_symbols
+                        .iter()
+                        .any(|a| a.trim().eq_ignore_ascii_case(s));
+                self.watch_list.push(StockWatchItem {
+                    symbol: s.to_string(),
+                    alias: self.aliases.get(s).cloned().unwrap_or_default(),
+                    enabled: true,
+                    alert_enabled: watch_alert,
+                    alert_window_secs: 120,
+                    alert_delta_pct: self.alert_delta_pct.max(0.0),
+                    alert_abs_pct: self.alert_abs_pct.max(0.0),
+                    alert_price_high: 0.0,
+                    alert_price_low: 0.0,
+                });
+            }
+        }
+        self.watch_list.retain(|w| !w.symbol.trim().is_empty());
+        for w in &mut self.watch_list {
+            w.symbol = w.symbol.trim().to_string();
+            w.alias = w.alias.trim().to_string();
+            w.alert_window_secs = w.alert_window_secs.clamp(10, 3600);
+            w.alert_delta_pct = w.alert_delta_pct.clamp(0.0, 30.0);
+            w.alert_abs_pct = w.alert_abs_pct.clamp(0.0, 50.0);
+            w.alert_price_high = w.alert_price_high.max(0.0);
+            w.alert_price_low = w.alert_price_low.max(0.0);
+        }
+        self.symbols = self
+            .watch_list
+            .iter()
+            .filter(|w| w.enabled)
+            .map(|w| w.symbol.clone())
+            .collect();
+        self.aliases.clear();
+        for w in &self.watch_list {
+            if !w.alias.is_empty() {
+                self.aliases.insert(w.symbol.clone(), w.alias.clone());
+            }
         }
     }
 }
@@ -362,14 +489,14 @@ impl Default for AiTasksModuleConfig {
             playback: ModulePlaybackConfig {
                 order: 3,
                 priority: 80,
-                display_mode: ModuleDisplayMode::AlwaysWhenActive,
-                notify_secs: 10,
+                display_mode: ModuleDisplayMode::EventOnly,
+                notify_secs: 15,
                 dwell_secs: 12,
                 marquee_speed_px_s: 38.0,
                 item_cycle_secs: 5,
                 skip_when_empty: true,
                 interrupt_on_event: true,
-                interrupt_secs: 10,
+                interrupt_secs: 15,
                 ..Default::default()
             },
             watch_antigravity: true,
@@ -432,8 +559,8 @@ impl Default for TodoModuleConfig {
         Self {
             playback: ModulePlaybackConfig {
                 order: 5,
-                priority: 90,
-                display_mode: ModuleDisplayMode::EventOnly,
+                priority: 50,
+                display_mode: ModuleDisplayMode::AlwaysWhenActive,
                 notify_secs: 20,
                 dwell_secs: 8,
                 marquee_speed_px_s: 36.0,
@@ -495,7 +622,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            config_version: 4,
+            config_version: 5,
             bar: BarConfig::default(),
             appearance: AppearanceConfig::default(),
             scroll: ScrollConfig::default(),
@@ -542,6 +669,7 @@ impl AppConfig {
         self.scroll.transition_ms = self.scroll.transition_ms.clamp(0, 800);
         self.modules.stock.refresh_secs = self.modules.stock.refresh_secs.clamp(3, 300);
         self.modules.stock.display_batch_size = self.modules.stock.display_batch_size.clamp(1, 6);
+        self.modules.stock.sync_watch_list();
         self.modules.stock.periodic_interval_secs =
             self.modules.stock.periodic_interval_secs.min(86400);
         self.modules.stock.alert_abs_pct = self.modules.stock.alert_abs_pct.clamp(0.0, 50.0);
@@ -600,7 +728,21 @@ impl AppConfig {
                     cfg.modules.stock.display_batch_size = 2;
                     cfg.modules.ai_tasks.show_thinking = false;
                     cfg.modules.ai_tasks.show_quota = false;
-                    cfg.config_version = 4;
+                    migrated = true;
+                }
+                if cfg.config_version < 5 {
+                    // Two-tier model: Persistent (Lyrics 90 > Stock 70 > Todo 50) vs Notifications (WeChat, AI, Stock Alerts, Todo Due)
+                    cfg.modules.lyrics.playback.display_mode = ModuleDisplayMode::AlwaysWhenActive;
+                    cfg.modules.lyrics.playback.priority = 90;
+                    cfg.modules.stock.playback.display_mode = ModuleDisplayMode::AlwaysWhenActive;
+                    cfg.modules.stock.playback.priority = 70;
+                    cfg.modules.stock.hide_when_market_closed = true;
+                    cfg.modules.stock.periodic_interval_secs = 0;
+                    cfg.modules.todo.playback.display_mode = ModuleDisplayMode::AlwaysWhenActive;
+                    cfg.modules.todo.playback.priority = 50;
+                    cfg.modules.ai_tasks.playback.display_mode = ModuleDisplayMode::EventOnly;
+                    cfg.modules.wechat.playback.display_mode = ModuleDisplayMode::EventOnly;
+                    cfg.config_version = 5;
                     migrated = true;
                 }
                 cfg.sanitize();

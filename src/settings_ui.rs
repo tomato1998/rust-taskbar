@@ -4,7 +4,7 @@ use crate::collectors::todo::{TodoInput, TodoPriority, TodoRepeat};
 use crate::collectors::CollectorRuntime;
 use crate::config::{
     format_hex_rgb, parse_hex_rgb, AppConfig, BarAnchor, DockMode, LayoutMode, ModuleDisplayMode,
-    PrivacyMode, ScrollStyle, StockColorScheme, ThemeMode, TransitionStyle,
+    PrivacyMode, ScrollStyle, StockColorScheme, StockWatchItem, ThemeMode, TransitionStyle,
 };
 use crate::gdiplus::{
     argb, create_rounded_rect_path, GdipCreateFont, GdipCreateFontFamilyFromName,
@@ -20,7 +20,6 @@ use crate::gdiplus::{
 use crate::model::ModuleId;
 use crate::tray::{pick_export_toml, pick_import_toml, pick_rgb_color};
 use crate::win_util::{apply_rounded_window_corners, dpi_scale_for_hwnd, from_wide, to_wide};
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::ptr;
@@ -135,13 +134,21 @@ const ID_T2_LRC_OFFSET: usize = 403;
 const ID_T2_LRC_CLEAR_CACHE: usize = 404;
 const ID_T2_APPLY: usize = 405;
 
-// Tab 3 controls (Stock Quotes, Alerts, Font & Colors - dedicated)
-const ID_T3_STK_SYMBOLS: usize = 450;
-const ID_T3_STK_ALIASES: usize = 451;
-const ID_T3_STK_ALERT_SYMS: usize = 452;
-const ID_T3_STK_PERIODIC: usize = 453;
-const ID_T3_STK_ABS_PCT: usize = 454;
-const ID_T3_STK_DELTA_PCT: usize = 455;
+// Tab 3 controls (Per-Stock Rules, Market Hours, Batch Paging, Font & Colors)
+const ID_T3_STK_LIST: usize = 450;
+const ID_T3_STK_ADD: usize = 451;
+const ID_T3_STK_DEL: usize = 452;
+const ID_T3_W_SYM: usize = 453;
+const ID_T3_W_ALIAS: usize = 454;
+const ID_T3_W_EN: usize = 455;
+const ID_T3_W_ALERT_EN: usize = 469;
+const ID_T3_W_WIN: usize = 470;
+const ID_T3_W_DELTA: usize = 471;
+const ID_T3_W_ABS: usize = 472;
+const ID_T3_W_HIGH: usize = 473;
+const ID_T3_W_LOW: usize = 474;
+const ID_T3_W_UPDATE: usize = 475;
+const ID_T3_STK_HIDE_CLOSED: usize = 476;
 const ID_T3_STK_SCHEME: usize = 456;
 const ID_T3_STK_REFRESH: usize = 457;
 const ID_T3_STK_FONT_FAM: usize = 458;
@@ -192,6 +199,8 @@ const ID_T6_TODO_DEL: usize = 708;
 const ID_T6_TODO_SOUND: usize = 709;
 const ID_T6_TODO_REMIND_MINS: usize = 710;
 const ID_T6_TODO_APPLY: usize = 711;
+const ID_T6_TODO_PIN: usize = 712;
+const ID_T6_TODO_NOTIFY: usize = 713;
 
 pub type ApplyConfigCallback = Box<dyn Fn(AppConfig)>;
 
@@ -215,6 +224,7 @@ struct SettingsState {
     tracking_mouse: bool,
     selected_module: ModuleId,
     ordered_modules: Vec<ModuleId>,
+    selected_stock_idx: usize,
     todo_ids: Vec<String>,
     tab_controls: [Vec<HWND>; TAB_COUNT],
     font_ui: HFONT,
@@ -356,6 +366,7 @@ pub fn open_settings_window(
             tracking_mouse: false,
             selected_module: first_mod,
             ordered_modules,
+            selected_stock_idx: 0,
             todo_ids: Vec::new(),
             tab_controls: Default::default(),
             font_ui,
@@ -395,8 +406,8 @@ fn cards_for_tab(tab: usize) -> Vec<CardDef> {
             CardDef { x, y: 294, w, h: 190, title: "本地歌词缓存与工作方式说明" },
         ],
         3 => vec![
-            CardDef { x, y: 78, w, h: 208, title: "自选股、波动预警与定时播报" },
-            CardDef { x, y: 298, w, h: 184, title: "股票独立字体与高对比度涨跌配色" },
+            CardDef { x, y: 78, w, h: 242, title: "单只股票独立监控与时间窗口预警配置" },
+            CardDef { x, y: 332, w, h: 192, title: "收市隐藏、分批展示与高对比配色" },
         ],
         4 => vec![
             CardDef { x, y: 78, w, h: 156, title: "AI 工具自动探测与思考 / 额度展示" },
@@ -581,11 +592,11 @@ unsafe fn build_tab1_modules(st: &mut SettingsState, hinst: HINSTANCE) {
     c.push(create_label(
         st.hwnd,
         hinst,
-        "提示：优先级越高越先抢占（默认 微信95 > 待办90 > AI80 > 股票70 > 歌词50）。",
+        "说明：常驻模块按优先级显示（默认 歌词90 > 股票70 > 待办50），其余折叠到点击弹窗；通知事件不分优先级，触发即通知。",
         rx,
-        466,
-        335,
-        36,
+        462,
+        340,
+        44,
         st.font_ui,
     ));
 
@@ -673,7 +684,7 @@ unsafe fn build_tab2_lyrics(st: &mut SettingsState, hinst: HINSTANCE) {
     c.push(create_label(
         st.hwnd,
         hinst,
-        "• 自动通过 Windows 系统媒体控制 (SMTC) 与网易云本地播放列表匹配歌曲并同步 LRC 歌词，无需开启桌面歌词。\r\n• 歌词默认优先级为 50：当微信、待办、AI 任务或股票预警触发时会自动礼让，结束后无缝恢复歌词。\r\n• 若某首歌歌词匹配异常，可点击下方按钮清空本地缓存重新拉取。",
+        "• 采用 Windows 音频引擎 (WASAPI) + 内核窗口标题无侵入检测网易云播放与切歌，零干扰后台自动下一首。\r\n• 播放音乐时常驻展示歌词（P90），不放歌自动切到开市股票或常驻待办；左键点击任务栏条可弹出总览面板。\r\n• 若某首歌歌词匹配异常，可点击下方按钮清空本地缓存重新拉取。",
         x,
         334,
         565,
@@ -707,64 +718,108 @@ unsafe fn build_tab2_lyrics(st: &mut SettingsState, hinst: HINSTANCE) {
 
 unsafe fn build_tab3_stock(st: &mut SettingsState, hinst: HINSTANCE) {
     let x = SIDEBAR_W_DIP + 38;
+    let s = st.dpi_scale;
+    st.cfg.modules.stock.sync_watch_list();
     let c = &mut st.tab_controls[3];
+
+    // Card 1: Per-stock watch list + independent alert parameters (y = 78..320)
+    let lb = CreateWindowExW(
+        WS_EX_CLIENTEDGE,
+        to_wide("LISTBOX").as_ptr(),
+        ptr::null(),
+        WS_CHILD | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY as u32,
+        sc(x, s),
+        sc(114, s),
+        sc(220, s),
+        sc(158, s),
+        st.hwnd,
+        ID_T3_STK_LIST as _,
+        hinst,
+        ptr::null(),
+    );
+    SendMessageW(lb, WM_SETFONT, st.font_ui as WPARAM, 0);
+    c.push(lb);
+
+    c.push(create_button(st.hwnd, hinst, ID_T3_STK_ADD, "＋ 新增股票", x, 278, 106, 28, st.font_ui));
+    c.push(create_button(st.hwnd, hinst, ID_T3_STK_DEL, "删除选中", x + 114, 278, 106, 28, st.font_ui));
+
+    let rx = x + 236;
+    c.push(create_label(st.hwnd, hinst, "股票代码:", rx, 118, 66, 22, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T3_W_SYM, "", rx + 68, 114, 106, 24, st.font_ui));
+    c.push(create_label(st.hwnd, hinst, "简称:", rx + 184, 118, 40, 22, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T3_W_ALIAS, "", rx + 226, 114, 116, 24, st.font_ui));
+
+    c.push(create_checkbox(st.hwnd, hinst, ID_T3_W_EN, "启用监控", rx, 150, 96, 22, true, st.font_bold));
+    c.push(create_checkbox(st.hwnd, hinst, ID_T3_W_ALERT_EN, "触发条件时单独弹出预警通知", rx + 106, 150, 236, 22, true, st.font_ui));
+
+    c.push(create_label(st.hwnd, hinst, "时间窗口(秒):", rx, 184, 88, 22, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T3_W_WIN, "120", rx + 92, 180, 62, 24, st.font_ui));
+    c.push(create_label(st.hwnd, hinst, "窗口波动(%):", rx + 168, 184, 86, 22, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T3_W_DELTA, "0.6", rx + 258, 180, 84, 24, st.font_ui));
+
+    c.push(create_label(st.hwnd, hinst, "日涨跌(%):", rx, 218, 88, 22, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T3_W_ABS, "2.5", rx + 92, 214, 62, 24, st.font_ui));
+    c.push(create_label(st.hwnd, hinst, "价格上限(0关):", rx + 168, 218, 94, 22, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T3_W_HIGH, "0", rx + 266, 214, 76, 24, st.font_ui));
+
+    c.push(create_label(st.hwnd, hinst, "价格下限(0关):", rx, 252, 94, 22, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T3_W_LOW, "0", rx + 96, 248, 76, 24, st.font_ui));
+    c.push(create_button(st.hwnd, hinst, ID_T3_W_UPDATE, "✓ 应用到当前股票", rx + 186, 246, 156, 28, st.font_bold));
+    c.push(create_label(st.hwnd, hinst, "代码格式：sh000001 / sz000858 / hk00700 / usNVDA", rx, 284, 345, 22, st.font_ui));
+
+    // Card 2: Market hours, batch paging, independent font & colors (y = 332..524)
     let stk = &st.cfg.modules.stock;
+    c.push(create_checkbox(
+        st.hwnd,
+        hinst,
+        ID_T3_STK_HIDE_CLOSED,
+        "收市期间不展示(A股/港股/美股)",
+        x,
+        372,
+        228,
+        22,
+        stk.hide_when_market_closed,
+        st.font_bold,
+    ));
+    c.push(create_label(st.hwnd, hinst, "每次展示(只):", x + 236, 374, 88, 22, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T3_STK_BATCH_SIZE, &stk.display_batch_size.to_string(), x + 328, 370, 40, 24, st.font_ui));
+    c.push(create_label(st.hwnd, hinst, "每批(秒):", x + 378, 374, 62, 22, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T3_STK_BATCH_SECS, &stk.playback.item_cycle_secs.to_string(), x + 442, 370, 40, 24, st.font_ui));
+    c.push(create_label(st.hwnd, hinst, "拉取(秒):", x + 490, 374, 60, 22, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T3_STK_REFRESH, &stk.refresh_secs.to_string(), x + 550, 370, 36, 24, st.font_ui));
 
-    // Card 1: Stock symbols, alerts & periodic broadcast
-    c.push(create_label(st.hwnd, hinst, "自选代码:", x, 118, 68, 22, st.font_ui));
-    c.push(create_edit(st.hwnd, hinst, ID_T3_STK_SYMBOLS, &stk.symbols.join(","), x + 72, 114, 245, 24, st.font_ui));
-    c.push(create_label(st.hwnd, hinst, "简称别名:", x + 328, 118, 66, 22, st.font_ui));
-    let alias_str: Vec<String> = stk.aliases.iter().map(|(k, v)| format!("{k}={v}")).collect();
-    c.push(create_edit(st.hwnd, hinst, ID_T3_STK_ALIASES, &alias_str.join(","), x + 398, 114, 178, 24, st.font_ui));
-
-    c.push(create_label(st.hwnd, hinst, "预警代码(空=全选):", x, 156, 122, 22, st.font_ui));
-    c.push(create_edit(st.hwnd, hinst, ID_T3_STK_ALERT_SYMS, &stk.alert_symbols.join(","), x + 126, 152, 190, 24, st.font_ui));
-    c.push(create_label(st.hwnd, hinst, "定时播报(秒,0关):", x + 328, 156, 118, 22, st.font_ui));
-    c.push(create_edit(st.hwnd, hinst, ID_T3_STK_PERIODIC, &stk.periodic_interval_secs.to_string(), x + 450, 152, 60, 24, st.font_ui));
-    c.push(create_label(st.hwnd, hinst, "(180=3分)", x + 514, 156, 66, 22, st.font_ui));
-
-    c.push(create_label(st.hwnd, hinst, "日涨跌预警(%):", x, 194, 98, 22, st.font_ui));
-    c.push(create_edit(st.hwnd, hinst, ID_T3_STK_ABS_PCT, &format!("{:.1}", stk.alert_abs_pct), x + 102, 190, 56, 24, st.font_ui));
-    c.push(create_label(st.hwnd, hinst, "短时异动(%):", x + 170, 194, 86, 22, st.font_ui));
-    c.push(create_edit(st.hwnd, hinst, ID_T3_STK_DELTA_PCT, &format!("{:.1}", stk.alert_delta_pct), x + 260, 190, 56, 24, st.font_ui));
-    c.push(create_label(st.hwnd, hinst, "拉取间隔(秒):", x + 328, 194, 88, 22, st.font_ui));
-    c.push(create_edit(st.hwnd, hinst, ID_T3_STK_REFRESH, &stk.refresh_secs.to_string(), x + 420, 190, 56, 24, st.font_ui));
-
-    c.push(create_label(st.hwnd, hinst, "涨跌习惯:", x, 232, 68, 22, st.font_ui));
-    let cb_sc = create_combo(st.hwnd, hinst, ID_T3_STK_SCHEME, x + 72, 228, 175, 100, st.font_ui);
-    combo_add_items(cb_sc, &["红涨绿跌 (A股/港股)", "绿涨红跌 (美股)"]);
+    c.push(create_label(st.hwnd, hinst, "涨跌:", x, 408, 38, 22, st.font_ui));
+    let cb_sc = create_combo(st.hwnd, hinst, ID_T3_STK_SCHEME, x + 40, 404, 148, 100, st.font_ui);
+    combo_add_items(cb_sc, &["红涨绿跌 (A/港股)", "绿涨红跌 (美股)"]);
     combo_set_sel(cb_sc, match stk.color_scheme { StockColorScheme::Cn => 0, StockColorScheme::Us => 1 });
     c.push(cb_sc);
-    c.push(create_label(st.hwnd, hinst, "每次最多展示(只):", x + 260, 232, 114, 22, st.font_ui));
-    c.push(create_edit(st.hwnd, hinst, ID_T3_STK_BATCH_SIZE, &stk.display_batch_size.to_string(), x + 378, 228, 44, 24, st.font_ui));
-    c.push(create_label(st.hwnd, hinst, "每批切换(秒):", x + 436, 232, 88, 22, st.font_ui));
-    c.push(create_edit(st.hwnd, hinst, ID_T3_STK_BATCH_SECS, &stk.playback.item_cycle_secs.to_string(), x + 528, 228, 48, 24, st.font_ui));
+    c.push(create_label(st.hwnd, hinst, "字体:", x + 198, 408, 38, 22, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T3_STK_FONT_FAM, &stk.font_family, x + 238, 404, 118, 24, st.font_ui));
+    c.push(create_label(st.hwnd, hinst, "字号:", x + 364, 408, 38, 22, st.font_ui));
+    c.push(create_edit(st.hwnd, hinst, ID_T3_STK_FONT_SIZE, &format!("{:.0}", stk.font_size), x + 404, 404, 36, 24, st.font_ui));
+    c.push(create_button(st.hwnd, hinst, ID_T3_STK_PRESET_LIGHT, "浅色预设", x + 448, 402, 66, 28, st.font_ui));
+    c.push(create_button(st.hwnd, hinst, ID_T3_STK_PRESET_DARK, "深色预设", x + 520, 402, 66, 28, st.font_ui));
 
-    // Card 2: Stock independent font & custom colors
-    c.push(create_label(st.hwnd, hinst, "股票字体(空=全局):", x, 338, 120, 22, st.font_ui));
-    c.push(create_edit(st.hwnd, hinst, ID_T3_STK_FONT_FAM, &stk.font_family, x + 124, 334, 155, 24, st.font_ui));
-    c.push(create_label(st.hwnd, hinst, "字号(0=全局):", x + 290, 338, 86, 22, st.font_ui));
-    c.push(create_edit(st.hwnd, hinst, ID_T3_STK_FONT_SIZE, &format!("{:.0}", stk.font_size), x + 378, 334, 48, 24, st.font_ui));
-    c.push(create_button(st.hwnd, hinst, ID_T3_STK_PRESET_LIGHT, "浅色高对比", x + 436, 332, 72, 28, st.font_ui));
-    c.push(create_button(st.hwnd, hinst, ID_T3_STK_PRESET_DARK, "深色鲜亮", x + 514, 332, 64, 28, st.font_ui));
-
-    c.push(create_owner_button(st.hwnd, hinst, ID_T3_STK_UP_COLOR, "上涨颜色", x, 378, 136, 36, st.font_ui));
-    c.push(create_owner_button(st.hwnd, hinst, ID_T3_STK_DOWN_COLOR, "下跌颜色", x + 148, 378, 136, 36, st.font_ui));
-    c.push(create_owner_button(st.hwnd, hinst, ID_T3_STK_FLAT_COLOR, "平盘颜色", x + 296, 378, 136, 36, st.font_ui));
-    c.push(create_owner_button(st.hwnd, hinst, ID_T3_STK_NAME_COLOR, "名称颜色", x + 444, 378, 136, 36, st.font_ui));
+    c.push(create_owner_button(st.hwnd, hinst, ID_T3_STK_UP_COLOR, "上涨颜色", x, 446, 136, 36, st.font_ui));
+    c.push(create_owner_button(st.hwnd, hinst, ID_T3_STK_DOWN_COLOR, "下跌颜色", x + 148, 446, 136, 36, st.font_ui));
+    c.push(create_owner_button(st.hwnd, hinst, ID_T3_STK_FLAT_COLOR, "平盘颜色", x + 296, 446, 136, 36, st.font_ui));
+    c.push(create_owner_button(st.hwnd, hinst, ID_T3_STK_NAME_COLOR, "名称颜色", x + 444, 446, 136, 36, st.font_ui));
 
     c.push(create_label(
         st.hwnd,
         hinst,
-        "点击上方色块可自由取色并实时预览生效；推荐根据任务栏浅/深背景选用「浅色高对比」或「深色鲜亮」预设。",
+        "提示：放歌期间股票折叠至点击弹窗并即点即刷；单股触发预警时无论是否放歌均单独通知。",
         x,
-        426,
-        575,
-        44,
+        490,
+        580,
+        24,
         st.font_ui,
     ));
 
     c.push(create_owner_button(st.hwnd, hinst, ID_T3_APPLY, "保存并应用股票设置", x - 16, 536, 190, 36, st.font_bold));
+
+    refresh_stock_listbox(st);
+    populate_selected_stock_fields(st);
 }
 
 unsafe fn build_tab4_ai(st: &mut SettingsState, hinst: HINSTANCE) {
@@ -904,16 +959,19 @@ unsafe fn build_tab6_todo(st: &mut SettingsState, hinst: HINSTANCE) {
     c.push(create_label(st.hwnd, hinst, "(如 18:30 或 2026-12-31 09:00)", x + 240, 424, 240, 22, st.font_ui));
 
     c.push(create_label(st.hwnd, hinst, "优先级:", x, 462, 58, 22, st.font_ui));
-    let cb_pr = create_combo(st.hwnd, hinst, ID_T6_TODO_PRIO, x + 76, 458, 115, 100, st.font_ui);
+    let cb_pr = create_combo(st.hwnd, hinst, ID_T6_TODO_PRIO, x + 62, 458, 96, 100, st.font_ui);
     combo_add_items(cb_pr, &["普通", "高优先级", "低优先级"]);
     combo_set_sel(cb_pr, 0);
     c.push(cb_pr);
 
-    c.push(create_label(st.hwnd, hinst, "重复周期:", x + 210, 462, 70, 22, st.font_ui));
-    let cb_rp = create_combo(st.hwnd, hinst, ID_T6_TODO_REPEAT, x + 284, 458, 130, 100, st.font_ui);
+    c.push(create_label(st.hwnd, hinst, "重复:", x + 168, 462, 40, 22, st.font_ui));
+    let cb_rp = create_combo(st.hwnd, hinst, ID_T6_TODO_REPEAT, x + 210, 458, 106, 100, st.font_ui);
     combo_add_items(cb_rp, &["不重复", "每天重复", "工作日重复"]);
     combo_set_sel(cb_rp, 0);
     c.push(cb_rp);
+
+    c.push(create_checkbox(st.hwnd, hinst, ID_T6_TODO_PIN, "常驻展示", x + 332, 462, 92, 22, true, st.font_bold));
+    c.push(create_checkbox(st.hwnd, hinst, ID_T6_TODO_NOTIFY, "到点通知", x + 432, 462, 92, 22, true, st.font_bold));
 
     c.push(create_owner_button(st.hwnd, hinst, ID_T6_TODO_ADD, "＋ 添加待办提醒", x - 16, 536, 170, 36, st.font_bold));
 
@@ -948,6 +1006,10 @@ unsafe fn switch_tab(st: &mut SettingsState, tab: usize) {
                     },
                 );
             }
+        }
+        3 => {
+            refresh_stock_listbox(st);
+            populate_selected_stock_fields(st);
         }
         6 => refresh_todo_listbox(st),
         _ => {}
@@ -1071,6 +1133,81 @@ unsafe fn read_selected_module_fields_into_cfg(st: &mut SettingsState) {
     st.cfg.scroll.transition_ms = get_edit_u32(st, 1, ID_T1_TRANS_MS, 240);
 }
 
+unsafe fn refresh_stock_listbox(st: &mut SettingsState) {
+    let Some(lb) = find_ctrl(st, 3, ID_T3_STK_LIST) else {
+        return;
+    };
+    SendMessageW(lb, LB_RESETCONTENT, 0, 0);
+    st.cfg.modules.stock.sync_watch_list();
+    let list = &st.cfg.modules.stock.watch_list;
+    if st.selected_stock_idx >= list.len() {
+        st.selected_stock_idx = list.len().saturating_sub(1);
+    }
+    for w in list {
+        let en = if w.enabled { "开" } else { "关" };
+        let name = if w.alias.is_empty() {
+            w.symbol.as_str()
+        } else {
+            w.alias.as_str()
+        };
+        let al = if w.alert_enabled {
+            format!("{}s±{:.1}%", w.alert_window_secs, w.alert_delta_pct)
+        } else {
+            "无预警".to_string()
+        };
+        let line = format!("[{en}] {} {name} · {al}", w.symbol);
+        let wide = to_wide(&line);
+        SendMessageW(lb, LB_ADDSTRING, 0, wide.as_ptr() as LPARAM);
+    }
+    if !list.is_empty() {
+        SendMessageW(lb, LB_SETCURSEL, st.selected_stock_idx, 0);
+    }
+}
+
+unsafe fn populate_selected_stock_fields(st: &SettingsState) {
+    let Some(w) = st.cfg.modules.stock.watch_list.get(st.selected_stock_idx) else {
+        set_edit_text(st, 3, ID_T3_W_SYM, "");
+        set_edit_text(st, 3, ID_T3_W_ALIAS, "");
+        return;
+    };
+    set_edit_text(st, 3, ID_T3_W_SYM, &w.symbol);
+    set_edit_text(st, 3, ID_T3_W_ALIAS, &w.alias);
+    set_checked(st, 3, ID_T3_W_EN, w.enabled);
+    set_checked(st, 3, ID_T3_W_ALERT_EN, w.alert_enabled);
+    set_edit_text(st, 3, ID_T3_W_WIN, &w.alert_window_secs.to_string());
+    set_edit_text(st, 3, ID_T3_W_DELTA, &format!("{:.1}", w.alert_delta_pct));
+    set_edit_text(st, 3, ID_T3_W_ABS, &format!("{:.1}", w.alert_abs_pct));
+    set_edit_text(st, 3, ID_T3_W_HIGH, &format!("{:.2}", w.alert_price_high));
+    set_edit_text(st, 3, ID_T3_W_LOW, &format!("{:.2}", w.alert_price_low));
+}
+
+unsafe fn read_selected_stock_fields_into_cfg(st: &mut SettingsState) {
+    let sym = get_edit_string(st, 3, ID_T3_W_SYM).trim().to_string();
+    if sym.is_empty() {
+        return;
+    }
+    let alias = get_edit_string(st, 3, ID_T3_W_ALIAS).trim().to_string();
+    let enabled = get_checked(st, 3, ID_T3_W_EN);
+    let alert_enabled = get_checked(st, 3, ID_T3_W_ALERT_EN);
+    let win = get_edit_u32(st, 3, ID_T3_W_WIN, 120);
+    let delta = get_edit_f64(st, 3, ID_T3_W_DELTA, 0.6);
+    let abs = get_edit_f64(st, 3, ID_T3_W_ABS, 2.5);
+    let high = get_edit_f64(st, 3, ID_T3_W_HIGH, 0.0);
+    let low = get_edit_f64(st, 3, ID_T3_W_LOW, 0.0);
+
+    if let Some(w) = st.cfg.modules.stock.watch_list.get_mut(st.selected_stock_idx) {
+        w.symbol = sym;
+        w.alias = alias;
+        w.enabled = enabled;
+        w.alert_enabled = alert_enabled;
+        w.alert_window_secs = win;
+        w.alert_delta_pct = delta;
+        w.alert_abs_pct = abs;
+        w.alert_price_high = high;
+        w.alert_price_low = low;
+    }
+}
+
 unsafe fn refresh_todo_listbox(st: &mut SettingsState) {
     let Some(lb) = find_ctrl(st, 6, ID_T6_TODO_LIST) else {
         return;
@@ -1078,7 +1215,15 @@ unsafe fn refresh_todo_listbox(st: &mut SettingsState) {
     SendMessageW(lb, LB_RESETCONTENT, 0, 0);
     st.todo_ids.clear();
     for item in st.runtime.todo_store.list_all() {
-        let status = if item.done { "[已完成]" } else { "[待办]" };
+        let status = if item.done {
+            "[已完成]"
+        } else if item.pin_persistent && item.notify_on_due {
+            "[常驻+通知]"
+        } else if item.pin_persistent {
+            "[常驻]"
+        } else {
+            "[通知]"
+        };
         let due = if item.due_at.is_empty() {
             String::new()
         } else {
@@ -1236,7 +1381,7 @@ unsafe fn paint_fluent_chrome(st: &SettingsState, hdc: HDC, rc: &RECT) {
     );
     gp_draw_text(
         g,
-        "v0.2.2 · 任务栏信息条",
+        "v0.3.0 · 任务栏信息条",
         18.0 * s,
         44.0 * s,
         164.0 * s,
@@ -1887,37 +2032,48 @@ unsafe fn handle_command(st: &mut SettingsState, id: usize, code: u16) {
             }
             (st.on_apply)(st.cfg.clone());
         }
-        ID_T3_APPLY => {
-            let sym_raw = get_edit_string(st, 3, ID_T3_STK_SYMBOLS);
-            st.cfg.modules.stock.symbols = sym_raw
-                .split([',', '，', ';', ' '])
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-
-            let alert_raw = get_edit_string(st, 3, ID_T3_STK_ALERT_SYMS);
-            st.cfg.modules.stock.alert_symbols = alert_raw
-                .split([',', '，', ';', ' '])
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-
-            let alias_raw = get_edit_string(st, 3, ID_T3_STK_ALIASES);
-            let mut map = BTreeMap::new();
-            for pair in alias_raw.split([',', '，', ';']) {
-                if let Some((k, v)) = pair.split_once('=') {
-                    let kt = k.trim();
-                    let vt = v.trim();
-                    if !kt.is_empty() && !vt.is_empty() {
-                        map.insert(kt.to_string(), vt.to_string());
-                    }
+        ID_T3_STK_LIST if code == 1 => {
+            read_selected_stock_fields_into_cfg(st);
+            if let Some(lb) = find_ctrl(st, 3, ID_T3_STK_LIST) {
+                let idx = SendMessageW(lb, LB_GETCURSEL, 0, 0) as isize;
+                if idx >= 0 && (idx as usize) < st.cfg.modules.stock.watch_list.len() {
+                    st.selected_stock_idx = idx as usize;
+                    populate_selected_stock_fields(st);
                 }
             }
-            st.cfg.modules.stock.aliases = map;
-            st.cfg.modules.stock.periodic_interval_secs =
-                get_edit_u32(st, 3, ID_T3_STK_PERIODIC, 180);
-            st.cfg.modules.stock.alert_abs_pct = get_edit_f64(st, 3, ID_T3_STK_ABS_PCT, 2.0);
-            st.cfg.modules.stock.alert_delta_pct = get_edit_f64(st, 3, ID_T3_STK_DELTA_PCT, 0.5);
+        }
+        ID_T3_STK_ADD => {
+            read_selected_stock_fields_into_cfg(st);
+            st.cfg.modules.stock.watch_list.push(StockWatchItem {
+                symbol: "sh600519".to_string(),
+                alias: "茅台".to_string(),
+                ..Default::default()
+            });
+            st.selected_stock_idx = st.cfg.modules.stock.watch_list.len().saturating_sub(1);
+            refresh_stock_listbox(st);
+            populate_selected_stock_fields(st);
+        }
+        ID_T3_STK_DEL => {
+            if st.selected_stock_idx < st.cfg.modules.stock.watch_list.len() {
+                st.cfg.modules.stock.watch_list.remove(st.selected_stock_idx);
+                if st.selected_stock_idx >= st.cfg.modules.stock.watch_list.len() {
+                    st.selected_stock_idx = st.cfg.modules.stock.watch_list.len().saturating_sub(1);
+                }
+                refresh_stock_listbox(st);
+                populate_selected_stock_fields(st);
+            }
+        }
+        ID_T3_W_UPDATE => {
+            read_selected_stock_fields_into_cfg(st);
+            st.cfg.sanitize();
+            refresh_stock_listbox(st);
+            populate_selected_stock_fields(st);
+            (st.on_apply)(st.cfg.clone());
+        }
+        ID_T3_APPLY => {
+            read_selected_stock_fields_into_cfg(st);
+            st.cfg.modules.stock.hide_when_market_closed =
+                get_checked(st, 3, ID_T3_STK_HIDE_CLOSED);
             st.cfg.modules.stock.refresh_secs = get_edit_u32(st, 3, ID_T3_STK_REFRESH, 10);
             st.cfg.modules.stock.display_batch_size =
                 get_edit_u32(st, 3, ID_T3_STK_BATCH_SIZE, 2) as usize;
@@ -1934,8 +2090,10 @@ unsafe fn handle_command(st: &mut SettingsState, id: usize, code: u16) {
                 _ => StockColorScheme::Cn,
             };
             st.cfg.sanitize();
+            refresh_stock_listbox(st);
+            populate_selected_stock_fields(st);
             (st.on_apply)(st.cfg.clone());
-            show_info(st.hwnd, "股票行情、预警与独立字体配色已保存！");
+            show_info(st.hwnd, "单股监控规则、收市隐藏与配色设置已保存！");
         }
         ID_T4_APPLY => {
             st.cfg.modules.ai_tasks.watch_antigravity = get_checked(st, 4, ID_T4_AI_AGY);
@@ -2034,12 +2192,16 @@ unsafe fn handle_command(st: &mut SettingsState, id: usize, code: u16) {
                 2 => TodoRepeat::Weekdays,
                 _ => TodoRepeat::None,
             };
+            let pin_persistent = get_checked(st, 6, ID_T6_TODO_PIN);
+            let notify_on_due = get_checked(st, 6, ID_T6_TODO_NOTIFY);
             st.runtime.todo_store.add_todo(
                 TodoInput {
                     title,
                     due_at,
                     priority,
                     repeat,
+                    pin_persistent,
+                    notify_on_due,
                 },
                 &st.runtime.hub,
             );

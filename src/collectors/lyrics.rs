@@ -1,3 +1,4 @@
+use crate::audio_session;
 use crate::config::{AppConfig, ModuleDisplayMode};
 use crate::http_client::{http_get_utf8, url_encode};
 use crate::model::{DisplayItem, InterruptEvent, ModuleId, ModuleSnapshot, StateHub, TextSpan};
@@ -49,8 +50,7 @@ pub fn spawn_lyrics_collector(
         let mut cached_media: Option<MediaState> = None;
         let mut local_play_pos_ms: i64 = 0;
         let mut last_loop_instant = Instant::now();
-
-        smtc::init_thread_winrt();
+        let mut last_netease_sound_at: Option<Instant> = None;
 
         while !stop.load(Ordering::Relaxed) {
             let loop_dt_ms = last_loop_instant.elapsed().as_millis() as i64;
@@ -76,10 +76,10 @@ pub fn spawn_lyrics_collector(
                 continue;
             }
 
-            // Poll SMTC / NetEase state gently every ~1500ms (zero interference with background playback)
-            if last_smtc_poll.elapsed() >= Duration::from_millis(1500) {
+            // Poll NetEase via 100% passive WASAPI + kernel window title (ZERO SMTC interaction!)
+            if last_smtc_poll.elapsed() >= Duration::from_millis(1200) {
                 last_smtc_poll = Instant::now();
-                cached_media = poll_media_state(prefer_netease_only);
+                cached_media = poll_media_state(prefer_netease_only, &mut last_netease_sound_at);
             }
 
             if let Some(ref media) = cached_media {
@@ -199,52 +199,65 @@ pub fn spawn_lyrics_collector(
     })
 }
 
-fn poll_media_state(prefer_netease_only: bool) -> Option<MediaState> {
-    // 1. Passively read NetEase Cloud Music window title (works even when minimized/hidden to tray,
-    //    and sends ZERO cross-process RPC/messages into cloudmusic.exe!).
-    let passive_netease_title = find_process_window_title_any("cloudmusic");
-    let has_passive_netease = passive_netease_title.is_some();
-
-    // 2. Query OS SMTC broker: when NetEase window title is already available, NEVER call
-    //    TryGetMediaPropertiesAsync on cloudmusic.exe (only read OS-broker playback status).
-    let sessions = smtc::poll_smtc_sessions(!has_passive_netease);
-
-    let mut other_playing: Option<smtc::SmtcSessionSnapshot> = None;
-    for s in sessions {
-        let low = s.app_id.to_ascii_lowercase();
-        let is_netease = low.contains("cloudmusic") || low.contains("netease");
-        if is_netease {
-            let (title, artist) = if let Some(ref raw) = passive_netease_title {
-                split_song_artist(raw)
-            } else {
-                (s.title.clone(), s.artist.clone())
+fn poll_media_state(
+    prefer_netease_only: bool,
+    last_netease_sound_at: &mut Option<Instant>,
+) -> Option<MediaState> {
+    // 1. ZERO-SMTC path for NetEase Cloud Music (`cloudmusic.exe`):
+    //    - Reads song title via passive kernel `GetWindowTextW` (works minimized/in tray, zero IPC).
+    //    - Detects playing vs paused via Windows Core Audio WASAPI (`AudioSrv`) session state & peak meter.
+    //    - NEVER opens WinRT SMTC against `cloudmusic.exe`, so background track auto-advance is 100% untouched!
+    if let Some(raw_title) = find_process_window_title_any("cloudmusic") {
+        let (title, artist) = split_song_artist(&raw_title);
+        if !title.is_empty() {
+            let is_playing = match audio_session::probe_process_audio("cloudmusic") {
+                Some((active, has_peak)) => {
+                    if has_peak {
+                        *last_netease_sound_at = Some(Instant::now());
+                        true
+                    } else if active {
+                        // Grace period (4s) bridges quiet song intros/outros without flickering.
+                        last_netease_sound_at
+                            .is_some_and(|t| t.elapsed() <= Duration::from_secs(4))
+                    } else {
+                        false
+                    }
+                }
+                None => false,
             };
-            if title.is_empty() {
-                return None;
-            }
             return Some(MediaState {
                 title,
                 artist,
-                is_playing: s.is_playing,
-                position_ms: s.position_ms,
+                is_playing,
+                position_ms: 0,
                 sampled_at: Instant::now(),
                 is_netease: true,
             });
         }
-        if !prefer_netease_only && s.is_playing && !s.title.is_empty() && other_playing.is_none() {
-            other_playing = Some(s);
-        }
     }
 
-    if let Some(s) = other_playing {
-        return Some(MediaState {
-            title: s.title,
-            artist: s.artist,
-            is_playing: s.is_playing,
-            position_ms: s.position_ms,
-            sampled_at: Instant::now(),
-            is_netease: false,
-        });
+    if prefer_netease_only {
+        return None;
+    }
+
+    // 2. Optional fallback for non-NetEase players ONLY when NetEase is not running.
+    let sessions = smtc::poll_smtc_sessions(false);
+    for s in sessions {
+        let low = s.app_id.to_ascii_lowercase();
+        let is_netease = low.contains("cloudmusic") || low.contains("netease");
+        if is_netease {
+            continue;
+        }
+        if s.is_playing && !s.title.is_empty() {
+            return Some(MediaState {
+                title: s.title,
+                artist: s.artist,
+                is_playing: true,
+                position_ms: s.position_ms,
+                sampled_at: Instant::now(),
+                is_netease: false,
+            });
+        }
     }
 
     None

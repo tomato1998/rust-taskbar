@@ -1,6 +1,7 @@
 use crate::collectors::CollectorRuntime;
 use crate::config::{AppConfig, BarAnchor};
 use crate::engine::DisplayEngine;
+use crate::flyout::{open_flyout_window, refresh_flyout_window};
 use crate::gdiplus::create_programmatic_tray_icon;
 use crate::model::ModuleId;
 use crate::render::BarRenderer;
@@ -14,7 +15,7 @@ use crate::tray::{
 };
 use crate::win_util::{
     activate_window_by_process, get_time_sec, is_alt_down, is_foreground_fullscreen_covering,
-    send_media_play_pause, to_wide, trim_working_set,
+    to_wide, trim_working_set,
 };
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -64,6 +65,7 @@ struct BarState {
     runtime: Arc<CollectorRuntime>,
     tray: Option<TrayIcon>,
     settings_hwnd: HWND,
+    flyout_hwnd: HWND,
     placement: BarPlacement,
     embedded_active: bool,
     visible: bool,
@@ -170,6 +172,7 @@ impl TaskbarApp {
                 runtime,
                 tray,
                 settings_hwnd: ptr::null_mut(),
+                flyout_hwnd: ptr::null_mut(),
                 placement,
                 embedded_active,
                 visible: true,
@@ -360,44 +363,66 @@ unsafe fn handle_menu_cmd(state_rc: &Rc<RefCell<BarState>>, cmd: u32) {
     }
 }
 
+unsafe fn toggle_flyout(state_rc: &Rc<RefCell<BarState>>) {
+    let existing = state_rc.borrow().flyout_hwnd;
+    if !existing.is_null() {
+        DestroyWindow(existing);
+        return;
+    }
+
+    let (placement, runtime) = {
+        let st = state_rc.borrow();
+        (st.placement, st.runtime.clone())
+    };
+    let open_rc = state_rc.clone();
+    let close_rc = state_rc.clone();
+    let hwnd = open_flyout_window(
+        placement,
+        runtime,
+        Box::new(move |tab| {
+            open_settings(&open_rc, tab);
+        }),
+        Box::new(move || {
+            if let Ok(mut st) = close_rc.try_borrow_mut() {
+                st.flyout_hwnd = ptr::null_mut();
+            }
+        }),
+    );
+    state_rc.borrow_mut().flyout_hwnd = hwnd;
+}
+
 unsafe fn handle_left_click(state_rc: &Rc<RefCell<BarState>>) {
-    let mut open_todo_tab = false;
+    let mut handled_notif = false;
     {
         let mut st = state_rc.borrow_mut();
         let frames = st.engine.resolve_frames(&st.cfg);
         if let Some(frame) = frames.first() {
-            match frame.module {
-                ModuleId::Lyrics => {
-                    send_media_play_pause();
-                }
-                ModuleId::Stock => {
-                    st.engine.step_item_in_slot(0);
-                    paint_bar(&mut st);
-                }
-                ModuleId::AiTasks => {
-                    if let Some(ref proc_name) = frame.click_process {
-                        let _ = activate_window_by_process(proc_name);
+            if frame.is_interrupt {
+                match frame.module {
+                    ModuleId::AiTasks => {
+                        if let Some(ref proc_name) = frame.click_process {
+                            let _ = activate_window_by_process(proc_name);
+                        }
+                        st.engine.clear_interrupt();
+                        paint_bar(&mut st);
+                        handled_notif = true;
                     }
-                    st.engine.clear_interrupt();
-                    paint_bar(&mut st);
-                }
-                ModuleId::WeChat => {
-                    let _ = activate_window_by_process("weixin");
-                    st.runtime.wechat_store.mark_all_read(&st.runtime.hub);
-                    st.engine.clear_interrupt();
-                    let snaps = st.runtime.hub.snapshot_all();
-                    st.engine.sync_snapshots(snaps);
-                    paint_bar(&mut st);
-                }
-                ModuleId::Todo => {
-                    st.engine.clear_interrupt();
-                    open_todo_tab = true;
+                    ModuleId::WeChat => {
+                        let _ = activate_window_by_process("weixin");
+                        st.runtime.wechat_store.mark_all_read(&st.runtime.hub);
+                        st.engine.clear_interrupt();
+                        let snaps = st.runtime.hub.snapshot_all();
+                        st.engine.sync_snapshots(snaps);
+                        paint_bar(&mut st);
+                        handled_notif = true;
+                    }
+                    _ => {}
                 }
             }
         }
     }
-    if open_todo_tab {
-        open_settings(state_rc, 6);
+    if !handled_notif {
+        toggle_flyout(state_rc);
     }
 }
 
@@ -449,7 +474,7 @@ unsafe extern "system" fn bar_wnd_proc(
 
     match msg {
         WM_APP_DATA_UPDATED => {
-            if let Ok(mut st) = state_rc.try_borrow_mut() {
+            let flyout_h = if let Ok(mut st) = state_rc.try_borrow_mut() {
                 let snaps = st.runtime.hub.snapshot_all();
                 st.engine.sync_snapshots(snaps);
                 let intrs = st.runtime.hub.drain_interrupts();
@@ -459,6 +484,12 @@ unsafe extern "system" fn bar_wnd_proc(
                 }
                 paint_bar(&mut st);
                 sync_anim_timer(&mut st);
+                st.flyout_hwnd
+            } else {
+                ptr::null_mut()
+            };
+            if !flyout_h.is_null() {
+                refresh_flyout_window(flyout_h);
             }
             0
         }

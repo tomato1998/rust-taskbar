@@ -1,9 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod audio_session;
 mod autostart;
 mod collectors;
 mod config;
 mod engine;
+mod flyout;
 mod gdiplus;
 mod http_client;
 mod local_api;

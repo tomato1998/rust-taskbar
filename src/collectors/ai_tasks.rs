@@ -137,8 +137,7 @@ impl AiHookStore {
             let mut guard = self.entries.write().unwrap();
             let prev_state = guard.get(&key).map(|e| e.status);
             guard.insert(key, entry.clone());
-            matches!(status, AiRunState::Done | AiRunState::Error)
-                && prev_state != Some(status)
+            status != AiRunState::Idle && prev_state != Some(status)
         };
 
         if should_interrupt {
@@ -152,14 +151,16 @@ impl AiHookStore {
                         c.modules.ai_tasks.show_quota,
                     )
                 })
-                .unwrap_or((10, true, true));
+                .unwrap_or((15, false, false));
             hub.push_interrupt(InterruptEvent {
                 module: ModuleId::AiTasks,
-                badge: format!("AI · {label}"),
+                badge: "AI".to_string(),
                 badge_color: if status == AiRunState::Error {
                     0xFFEF_4444
-                } else {
+                } else if status == AiRunState::Done {
                     0xFF10_B981
+                } else {
+                    ModuleId::AiTasks.default_badge_color()
                 },
                 item: format_ai_item(&entry, show_t, show_q),
                 items: Vec::new(),
@@ -324,14 +325,29 @@ pub fn spawn_ai_collector(
                 };
                 let snap = ModuleSnapshot {
                     module: ModuleId::AiTasks,
-                    badge,
+                    badge: badge.clone(),
                     badge_color: ModuleId::AiTasks.default_badge_color(),
-                    items,
+                    items: items.clone(),
                     has_active_work: has_running,
                     unread_count: 0,
                     updated_at_ms: get_tick_ms(),
                 };
                 hub.update_snapshot(snap);
+                // In the two-tier model, AI task execution triggers a notification immediately!
+                if has_running {
+                    if let Some(first) = items.first().cloned() {
+                        hub.push_interrupt(InterruptEvent {
+                            module: ModuleId::AiTasks,
+                            badge,
+                            badge_color: ModuleId::AiTasks.default_badge_color(),
+                            item: first,
+                            items: if items.len() > 1 { items } else { Vec::new() },
+                            duration_secs: ai_cfg.playback.notify_secs,
+                            priority_override: 0,
+                            play_sound: false,
+                        });
+                    }
+                }
                 on_updated();
             }
 
@@ -865,7 +881,7 @@ mod tests {
             },
             &hub,
         );
-        assert!(hub.drain_interrupts().is_empty());
+        assert_eq!(hub.drain_interrupts().len(), 1);
         assert_eq!(store.active_entries().len(), 1);
 
         store.upsert(

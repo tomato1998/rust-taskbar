@@ -1,12 +1,12 @@
-use crate::config::AppConfig;
+use crate::config::{AppConfig, StockWatchItem};
 use crate::http_client::{http_get_gbk, http_get_utf8};
 use crate::model::{
     DisplayItem, InterruptEvent, ModuleId, ModuleSnapshot, SpanTone, StateHub, TextSpan,
 };
 use crate::win_util::{get_tick_ms, local_now_ymd_hm};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -18,165 +18,329 @@ pub struct StockQuote {
     pub change_pct: f64,
 }
 
+#[derive(Debug, Clone)]
+pub struct CachedStockQuote {
+    pub quote: StockQuote,
+    pub display_name: String,
+    pub market_open: bool,
+}
+
+/// Shared stock quote store + on-demand instant refresh trigger (used by the click Flyout).
+pub struct StockQuoteStore {
+    latest: RwLock<Vec<CachedStockQuote>>,
+    last_refresh_hm: RwLock<String>,
+    refreshing: AtomicBool,
+    wake_lock: Mutex<u64>,
+    wake_cv: Condvar,
+}
+
+impl StockQuoteStore {
+    pub fn new() -> Self {
+        Self {
+            latest: RwLock::new(Vec::new()),
+            last_refresh_hm: RwLock::new(String::new()),
+            refreshing: AtomicBool::new(false),
+            wake_lock: Mutex::new(0),
+            wake_cv: Condvar::new(),
+        }
+    }
+
+    pub fn snapshot(&self) -> (Vec<CachedStockQuote>, String, bool) {
+        let quotes = self.latest.read().map(|g| g.clone()).unwrap_or_default();
+        let hm = self
+            .last_refresh_hm
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let busy = self.refreshing.load(Ordering::Relaxed);
+        (quotes, hm, busy)
+    }
+
+    /// Wakes the stock collector thread immediately to fetch fresh live quotes right now.
+    pub fn request_immediate_refresh(&self) {
+        self.refreshing.store(true, Ordering::Relaxed);
+        if let Ok(mut seq) = self.wake_lock.lock() {
+            *seq = seq.wrapping_add(1);
+            self.wake_cv.notify_all();
+        }
+    }
+
+    fn set_quotes(&self, list: Vec<CachedStockQuote>) {
+        if let Ok(mut g) = self.latest.write() {
+            *g = list;
+        }
+        let (_, _, _, hh, mm, _) = local_now_ymd_hm();
+        if let Ok(mut g) = self.last_refresh_hm.write() {
+            *g = format!("{hh:02}:{mm:02}");
+        }
+        self.refreshing.store(false, Ordering::Relaxed);
+    }
+
+    fn wait_or_stop(&self, stop: &AtomicBool, total_ms: u64, last_seq: &mut u64) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(total_ms);
+        let Ok(mut guard) = self.wake_lock.lock() else {
+            return false;
+        };
+        while !stop.load(Ordering::Relaxed) {
+            if *guard != *last_seq {
+                *last_seq = *guard;
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let step = (deadline - now).min(Duration::from_millis(250));
+            let Ok((g, _)) = self.wake_cv.wait_timeout(guard, step) else {
+                return false;
+            };
+            guard = g;
+        }
+        false
+    }
+}
+
 pub fn spawn_stock_collector(
     cfg: Arc<RwLock<AppConfig>>,
     hub: Arc<StateHub>,
+    store: Arc<StockQuoteStore>,
     stop: Arc<AtomicBool>,
     on_updated: Arc<dyn Fn() + Send + Sync>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let mut prev_pcts: HashMap<String, f64> = HashMap::new();
+        // Per-symbol sliding time-window samples: VecDeque<(Instant, change_pct)>
+        let mut pct_windows: HashMap<String, VecDeque<(Instant, f64)>> = HashMap::new();
         let mut last_alert_time: HashMap<String, Instant> = HashMap::new();
-        let mut last_periodic = Instant::now() - Duration::from_secs(9999);
-        let mut seeded_startup = false;
+        let mut last_wake_seq = 0u64;
 
         while !stop.load(Ordering::Relaxed) {
-            let stk_cfg = cfg
+            let mut stk_cfg = cfg
                 .read()
                 .ok()
                 .map(|g| g.modules.stock.clone())
                 .unwrap_or_default();
+            stk_cfg.sync_watch_list();
 
-            if !stk_cfg.playback.enabled || stk_cfg.symbols.is_empty() {
-                sleep_interruptible(&stop, 1500);
+            let active_rules: Vec<StockWatchItem> = stk_cfg
+                .watch_list
+                .iter()
+                .filter(|w| w.enabled && !w.symbol.is_empty())
+                .cloned()
+                .collect();
+
+            if !stk_cfg.playback.enabled || active_rules.is_empty() {
+                hub.update_snapshot(ModuleSnapshot::empty(ModuleId::Stock));
+                store.wait_or_stop(&stop, 1500, &mut last_wake_seq);
                 continue;
             }
 
-            let quotes = fetch_quotes_tencent(&stk_cfg.symbols)
+            let all_symbols: Vec<String> = active_rules.iter().map(|w| w.symbol.clone()).collect();
+            let quotes = fetch_quotes_tencent(&all_symbols)
                 .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| fetch_quotes_eastmoney(&stk_cfg.symbols));
+                .unwrap_or_else(|| fetch_quotes_eastmoney(&all_symbols));
 
             if !quotes.is_empty() {
-                let batch_size = stk_cfg.display_batch_size.clamp(1, 6);
-                let items = build_stock_batch_items(&quotes, &stk_cfg.aliases, batch_size, false);
-
-                let snap = ModuleSnapshot {
-                    module: ModuleId::Stock,
-                    badge: "行情".to_string(),
-                    badge_color: ModuleId::Stock.default_badge_color(),
-                    items: items.clone(),
-                    has_active_work: false,
-                    unread_count: 0,
-                    updated_at_ms: get_tick_ms(),
-                };
-                hub.update_snapshot(snap);
-
-                // 1. Check volatility alerts for watched symbols
-                let mut alert_quotes: Vec<StockQuote> = Vec::new();
+                let now_local = local_now_ymd_hm();
                 let now = Instant::now();
-                for q in &quotes {
-                    let prev = prev_pcts.get(&q.symbol).copied();
-                    let triggered = should_trigger_stock_alert(
-                        q,
-                        prev,
-                        &stk_cfg.alert_symbols,
-                        stk_cfg.alert_abs_pct,
-                        stk_cfg.alert_delta_pct,
-                    );
-                    prev_pcts.insert(q.symbol.clone(), q.change_pct);
+                let rule_map: HashMap<String, &StockWatchItem> = active_rules
+                    .iter()
+                    .map(|w| (w.symbol.to_ascii_lowercase(), w))
+                    .collect();
 
-                    if triggered {
+                // Update full live quote cache for the click Flyout (includes market_open badge)
+                let mut cached_all: Vec<CachedStockQuote> = Vec::with_capacity(quotes.len());
+                let mut open_quotes: Vec<StockQuote> = Vec::new();
+                for q in &quotes {
+                    let rule = rule_map.get(&q.symbol.to_ascii_lowercase()).copied();
+                    let m_open = is_symbol_market_open(&q.symbol, now_local);
+                    let display_name = rule
+                        .and_then(|r| {
+                            if !r.alias.trim().is_empty() {
+                                Some(r.alias.trim().to_string())
+                            } else {
+                                None
+                            }
+                        })
+                        .or_else(|| {
+                            stk_cfg
+                                .aliases
+                                .get(&q.symbol)
+                                .filter(|s| !s.trim().is_empty())
+                                .cloned()
+                        })
+                        .unwrap_or_else(|| q.name.clone());
+
+                    cached_all.push(CachedStockQuote {
+                        quote: q.clone(),
+                        display_name,
+                        market_open: m_open,
+                    });
+
+                    if !stk_cfg.hide_when_market_closed || m_open {
+                        open_quotes.push(q.clone());
+                    }
+                }
+                store.set_quotes(cached_all);
+
+                // Persistent taskbar display ONLY shows currently open markets (empty during A-share/HK close!)
+                let batch_size = stk_cfg.display_batch_size.clamp(1, 6);
+                if open_quotes.is_empty() {
+                    hub.update_snapshot(ModuleSnapshot::empty(ModuleId::Stock));
+                } else {
+                    let items =
+                        build_stock_batch_items(&open_quotes, &stk_cfg.aliases, batch_size, false);
+                    let snap = ModuleSnapshot {
+                        module: ModuleId::Stock,
+                        badge: "行情".to_string(),
+                        badge_color: ModuleId::Stock.default_badge_color(),
+                        items,
+                        has_active_work: false,
+                        unread_count: 0,
+                        updated_at_ms: get_tick_ms(),
+                    };
+                    hub.update_snapshot(snap);
+                }
+
+                // Per-stock sliding-window volatility / daily % / price alerts (ONLY for open markets!)
+                for q in &open_quotes {
+                    let Some(rule) = rule_map.get(&q.symbol.to_ascii_lowercase()).copied() else {
+                        continue;
+                    };
+                    if !rule.alert_enabled {
+                        continue;
+                    }
+                    let hist = pct_windows.entry(q.symbol.clone()).or_default();
+                    let reason = evaluate_stock_watch_alert(q, rule, hist, now);
+                    if let Some(reason_text) = reason {
+                        let cooldown_secs = (rule.alert_window_secs as u64).clamp(60, 300);
                         let cooled = last_alert_time
                             .get(&q.symbol)
-                            .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(90));
+                            .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(cooldown_secs));
                         if cooled {
                             last_alert_time.insert(q.symbol.clone(), now);
-                            alert_quotes.push(q.clone());
-                        }
-                    }
-                }
-
-                if !alert_quotes.is_empty() {
-                    let alert_items =
-                        build_stock_batch_items(&alert_quotes, &stk_cfg.aliases, batch_size, true);
-                    let first = alert_items[0].clone();
-                    hub.push_interrupt(InterruptEvent {
-                        module: ModuleId::Stock,
-                        badge: "异动预警".to_string(),
-                        badge_color: 0xFFD9_2D20,
-                        item: first,
-                        items: alert_items,
-                        duration_secs: stk_cfg.playback.notify_secs,
-                        priority_override: stk_cfg.playback.priority.max(75),
-                        play_sound: false,
-                    });
-                    on_updated();
-                } else if stk_cfg.periodic_interval_secs > 0 {
-                    // 2. Periodic long-interval broadcast (default every 180s = 3 minutes)
-                    let interval = Duration::from_secs(stk_cfg.periodic_interval_secs as u64);
-                    let due_periodic = !seeded_startup || last_periodic.elapsed() >= interval;
-                    if due_periodic {
-                        seeded_startup = true;
-                        last_periodic = now;
-                        if let Some(first) = items.first().cloned() {
+                            let alert_item =
+                                build_single_alert_item(q, rule, &reason_text);
                             hub.push_interrupt(InterruptEvent {
                                 module: ModuleId::Stock,
-                                badge: "行情播报".to_string(),
-                                badge_color: ModuleId::Stock.default_badge_color(),
-                                item: first,
-                                items,
+                                badge: "股票预警".to_string(),
+                                badge_color: 0xFFD9_2D20,
+                                item: alert_item,
+                                items: Vec::new(),
                                 duration_secs: stk_cfg.playback.notify_secs,
-                                priority_override: stk_cfg.playback.priority,
+                                priority_override: 0,
                                 play_sound: false,
                             });
-                            on_updated();
                         }
                     }
-                } else {
-                    on_updated();
                 }
+
+                on_updated();
             }
 
-            let sleep_s = if is_likely_trading_hour() {
+            let any_open = active_rules
+                .iter()
+                .any(|w| is_symbol_market_open(&w.symbol, local_now_ymd_hm()));
+            let sleep_s = if any_open {
                 stk_cfg.refresh_secs.max(5)
             } else {
-                stk_cfg.refresh_secs.max(30)
+                stk_cfg.refresh_secs.max(45)
             };
-            sleep_interruptible(&stop, (sleep_s as u64) * 1000);
+            store.wait_or_stop(&stop, (sleep_s as u64) * 1000, &mut last_wake_seq);
         }
     })
 }
 
-pub fn should_trigger_stock_alert(
+/// Evaluates whether a single stock's market is currently in trading hours (local time = UTC+8 Beijing Time).
+/// - A-share (`sh*` / `sz*` / `bj*`): Mon–Fri `09:15–11:30` & `13:00–15:00`
+/// - HK (`hk*`): Mon–Fri `09:30–12:00` & `13:00–16:00`
+/// - US (`us*`): Mon–Fri `21:30–23:59` & Tue–Sat `00:00–05:00`
+pub fn is_symbol_market_open(symbol: &str, local_now: (i32, u32, u32, u32, u32, u32)) -> bool {
+    let (_, _, _, hh, mm, dow) = local_now;
+    let mins = hh * 60 + mm;
+    let s = symbol.trim().to_ascii_lowercase();
+    if s.starts_with("sh") || s.starts_with("sz") || s.starts_with("bj") {
+        if dow == 0 || dow == 6 {
+            return false;
+        }
+        (9 * 60 + 15..=11 * 60 + 30).contains(&mins) || (13 * 60..=15 * 60).contains(&mins)
+    } else if s.starts_with("hk") {
+        if dow == 0 || dow == 6 {
+            return false;
+        }
+        (9 * 60 + 30..=12 * 60).contains(&mins) || (13 * 60..=16 * 60).contains(&mins)
+    } else if s.starts_with("us") {
+        let night_open = (1..=5).contains(&dow) && mins >= 21 * 60 + 30;
+        let early_morning_open = (2..=6).contains(&dow) && mins <= 5 * 60;
+        night_open || early_morning_open
+    } else {
+        // Unknown market prefix: treat Mon–Fri daytime as open
+        dow != 0 && dow != 6
+    }
+}
+
+/// Evaluates per-stock sliding time-window volatility, daily change %, and price bounds.
+/// Returns `Some(reason)` when an alert condition is met.
+pub fn evaluate_stock_watch_alert(
     q: &StockQuote,
-    prev_pct: Option<f64>,
-    alert_symbols: &[String],
-    abs_threshold: f64,
-    delta_threshold: f64,
-) -> bool {
-    if !alert_symbols.is_empty()
-        && !alert_symbols
-            .iter()
-            .any(|s| s.trim().eq_ignore_ascii_case(&q.symbol))
-    {
-        return false;
-    }
-    if abs_threshold > 0.0 && q.change_pct.abs() >= abs_threshold {
-        return true;
-    }
-    if let Some(prev) = prev_pct {
-        if delta_threshold > 0.0 && (q.change_pct - prev).abs() >= delta_threshold {
-            return true;
+    rule: &StockWatchItem,
+    history: &mut VecDeque<(Instant, f64)>,
+    now: Instant,
+) -> Option<String> {
+    let win = Duration::from_secs(rule.alert_window_secs.clamp(10, 3600) as u64);
+    while let Some((ts, _)) = history.front() {
+        if now.saturating_duration_since(*ts) > win {
+            history.pop_front();
+        } else {
+            break;
         }
     }
-    false
+    let oldest_pct = history.front().map(|(_, p)| *p);
+    history.push_back((now, q.change_pct));
+
+    if rule.alert_price_high > 0.0 && q.price >= rule.alert_price_high {
+        return Some(format!("突破上限 {:.2}", rule.alert_price_high));
+    }
+    if rule.alert_price_low > 0.0 && q.price <= rule.alert_price_low {
+        return Some(format!("跌破下限 {:.2}", rule.alert_price_low));
+    }
+    if let Some(base_pct) = oldest_pct {
+        let delta = q.change_pct - base_pct;
+        if rule.alert_delta_pct > 0.0 && delta.abs() >= rule.alert_delta_pct {
+            let sign = if delta >= 0.0 { "+" } else { "" };
+            return Some(format!("{}秒 {sign}{delta:.2}%", rule.alert_window_secs));
+        }
+    }
+    if rule.alert_abs_pct > 0.0 && q.change_pct.abs() >= rule.alert_abs_pct {
+        return Some(format!("日波动≥{:.1}%", rule.alert_abs_pct));
+    }
+    None
 }
 
-fn sleep_interruptible(stop: &AtomicBool, total_ms: u64) {
-    let mut left = total_ms;
-    while left > 0 && !stop.load(Ordering::Relaxed) {
-        let step = left.min(250);
-        std::thread::sleep(Duration::from_millis(step));
-        left -= step;
+fn build_single_alert_item(q: &StockQuote, rule: &StockWatchItem, reason: &str) -> DisplayItem {
+    let label = if !rule.alias.trim().is_empty() {
+        rule.alias.trim().to_string()
+    } else {
+        q.name.clone()
+    };
+    let tone = if q.change_pct > 0.0001 {
+        SpanTone::Positive
+    } else if q.change_pct < -0.0001 {
+        SpanTone::Negative
+    } else {
+        SpanTone::StockFlat
+    };
+    let sign = if q.change_pct > 0.0 { "+" } else { "" };
+    DisplayItem {
+        id: format!("alert-{}", q.symbol),
+        spans: vec![
+            TextSpan::bold(format!("{label} "), SpanTone::StockName),
+            TextSpan::colored(format!("{:.2} ", q.price), tone),
+            TextSpan::bold(format!("{sign}{:.2}%", q.change_pct), tone),
+            TextSpan::secondary(format!(" · {reason}")),
+        ],
+        click_process: None,
+        alert: true,
     }
-}
-
-fn is_likely_trading_hour() -> bool {
-    let (_, _, _, hour, _, dow) = local_now_ymd_hm();
-    if dow == 0 || dow == 6 {
-        return false;
-    }
-    (9..=16).contains(&hour) || hour >= 21 || hour <= 5
 }
 
 /// Groups stock quotes into static pages of at most `batch_size` quotes each, so the bar
@@ -383,26 +547,63 @@ mod tests {
     }
 
     #[test]
-    fn triggers_volatility_alert_on_threshold_or_delta_for_watched_symbol() {
-        let q = StockQuote {
-            symbol: "usNVDA".into(),
-            name: "英伟达".into(),
-            price: 145.0,
-            change: 3.5,
-            change_pct: 2.45,
-        };
-        assert!(should_trigger_stock_alert(&q, Some(2.4), &["usNVDA".into()], 2.0, 0.5));
-        assert!(!should_trigger_stock_alert(&q, Some(2.4), &["hk00700".into()], 2.0, 0.5));
-        // Delta trigger even below abs threshold
-        let q2 = StockQuote {
+    fn market_hours_hides_closed_ashare_and_hk() {
+        // Wednesday 10:30 -> A-share & HK open, US closed
+        let wed_1030 = (2026, 12, 30, 10, 30, 3);
+        assert!(is_symbol_market_open("sh000001", wed_1030));
+        assert!(is_symbol_market_open("hk00700", wed_1030));
+        assert!(!is_symbol_market_open("usNVDA", wed_1030));
+
+        // Wednesday 12:15 -> A-share & HK lunch break (closed!)
+        let wed_1215 = (2026, 12, 30, 12, 15, 3);
+        assert!(!is_symbol_market_open("sh000001", wed_1215));
+        assert!(!is_symbol_market_open("hk00700", wed_1215));
+
+        // Wednesday 15:30 -> A-share closed, HK still open (until 16:00)
+        let wed_1530 = (2026, 12, 30, 15, 30, 3);
+        assert!(!is_symbol_market_open("sh000001", wed_1530));
+        assert!(is_symbol_market_open("hk00700", wed_1530));
+
+        // Wednesday 16:30 -> Both A-share & HK closed
+        let wed_1630 = (2026, 12, 30, 16, 30, 3);
+        assert!(!is_symbol_market_open("sh000001", wed_1630));
+        assert!(!is_symbol_market_open("hk00700", wed_1630));
+
+        // Sunday 10:30 -> All closed
+        let sun_1030 = (2026, 12, 27, 10, 30, 0);
+        assert!(!is_symbol_market_open("sh000001", sun_1030));
+        assert!(!is_symbol_market_open("hk00700", sun_1030));
+        assert!(!is_symbol_market_open("usNVDA", sun_1030));
+    }
+
+    #[test]
+    fn sliding_window_volatility_and_price_alerts_trigger_per_stock() {
+        let rule = StockWatchItem {
             symbol: "hk00700".into(),
-            name: "腾讯".into(),
-            price: 410.0,
-            change: 4.0,
-            change_pct: 1.1,
+            alias: "腾讯".into(),
+            enabled: true,
+            alert_enabled: true,
+            alert_window_secs: 60,
+            alert_delta_pct: 0.8,
+            alert_abs_pct: 3.0,
+            alert_price_high: 420.0,
+            alert_price_low: 0.0,
         };
-        assert!(should_trigger_stock_alert(&q2, Some(0.4), &[], 2.0, 0.5));
-        assert!(!should_trigger_stock_alert(&q2, Some(0.9), &[], 2.0, 0.5));
+        let mut hist = VecDeque::new();
+        let t0 = Instant::now();
+        let q1 = StockQuote { symbol: "hk00700".into(), name: "腾讯".into(), price: 400.0, change: 2.0, change_pct: 0.5 };
+        assert!(evaluate_stock_watch_alert(&q1, &rule, &mut hist, t0).is_none());
+
+        // Within 30s, change_pct jumps by +0.9% -> triggers sliding-window volatility alert!
+        let q2 = StockQuote { symbol: "hk00700".into(), name: "腾讯".into(), price: 404.0, change: 5.6, change_pct: 1.4 };
+        let res = evaluate_stock_watch_alert(&q2, &rule, &mut hist, t0 + Duration::from_secs(30));
+        assert!(res.is_some());
+        assert!(res.unwrap().contains("60秒"));
+
+        // Price crosses upper limit 420.0 -> triggers price alert!
+        let q3 = StockQuote { symbol: "hk00700".into(), name: "腾讯".into(), price: 421.0, change: 8.0, change_pct: 1.5 };
+        let res2 = evaluate_stock_watch_alert(&q3, &rule, &mut hist, t0 + Duration::from_secs(40));
+        assert!(res2.unwrap().contains("突破上限"));
     }
 
     #[test]

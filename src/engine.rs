@@ -67,7 +67,7 @@ impl SlotState {
 #[derive(Debug, Clone)]
 pub struct TimedNotification {
     pub event: InterruptEvent,
-    pub priority: u32,
+    pub triggered_seq: u64,
     pub remaining_sec: f64,
     pub marquee_offset_px: f32,
     pub marquee_phase: MarqueePhase,
@@ -100,8 +100,10 @@ pub struct ResolvedSlotFrame {
 pub struct DisplayEngine {
     pub snapshots: HashMap<ModuleId, ModuleSnapshot>,
     pub slots: Vec<SlotState>,
-    /// Priority-arbitrated timed event notifications keyed by ModuleId.
+    /// Active timed event notifications (WeChat, AI, Stock Alert, Todo Due).
+    /// Notifications do NOT compete by priority: the most recently triggered event wins immediately!
     pub notifications: HashMap<ModuleId, TimedNotification>,
+    next_notif_seq: u64,
     /// Optional temporary user override (mouse wheel / right-click jump).
     pub manual_override: Option<(ModuleId, f64)>,
     pub manual_paused: bool,
@@ -119,6 +121,7 @@ impl DisplayEngine {
             snapshots,
             slots: Vec::new(),
             notifications: HashMap::new(),
+            next_notif_seq: 1,
             manual_override: None,
             manual_paused: false,
             hovered: false,
@@ -170,16 +173,13 @@ impl DisplayEngine {
         if dur == 0 {
             return;
         }
-        let prio = if ev.priority_override > 0 {
-            ev.priority_override
-        } else {
-            pb.priority
-        };
+        let seq = self.next_notif_seq;
+        self.next_notif_seq = self.next_notif_seq.saturating_add(1);
         self.notifications.insert(
             ev.module,
             TimedNotification {
                 event: ev,
-                priority: prio,
+                triggered_seq: seq,
                 remaining_sec: dur as f64,
                 marquee_offset_px: 0.0,
                 marquee_phase: MarqueePhase::StartPause,
@@ -203,11 +203,12 @@ impl DisplayEngine {
         self.manual_paused
     }
 
-    /// Returns the highest-priority active timed notification's ModuleId (if any).
+    /// Returns the most recently triggered active notification's ModuleId.
+    /// Notifications do NOT compete by priority — whichever event triggered latest shows immediately!
     fn top_notification_module(&self) -> Option<ModuleId> {
         self.notifications
             .iter()
-            .max_by_key(|(_, n)| (n.priority, (n.remaining_sec * 10.0) as i64))
+            .max_by_key(|(_, n)| n.triggered_seq)
             .map(|(m, _)| *m)
     }
 
@@ -312,30 +313,6 @@ impl DisplayEngine {
         let next = enabled_all[next_pos];
         self.slots[slot_idx].switch_to(next);
         self.manual_override = Some((next, 12.0));
-    }
-
-    pub fn step_item_in_slot(&mut self, slot_idx: usize) {
-        if let Some(top_mod) = self.top_notification_module() {
-            if let Some(n) = self.notifications.get_mut(&top_mod) {
-                if n.event.items.len() > 1 {
-                    n.item_index = (n.item_index + 1) % n.event.items.len();
-                    n.item_elapsed_sec = 0.0;
-                    n.marquee_offset_px = 0.0;
-                    return;
-                }
-            }
-        }
-        if let Some(slot) = self.slots.get_mut(slot_idx) {
-            let count = self
-                .snapshots
-                .get(&slot.current_module)
-                .map_or(0, |s| s.items.len());
-            if count > 1 {
-                slot.item_index = (slot.item_index + 1) % count;
-                slot.item_elapsed_sec = 0.0;
-                slot.reset_marquee();
-            }
-        }
     }
 
     #[cfg(test)]
@@ -535,24 +512,11 @@ impl DisplayEngine {
         dirty
     }
 
-    /// Returns the winning active timed notification ONLY if its priority >= highest active
-    /// persistent module priority.
-    fn winning_notification(&self, cfg: &AppConfig) -> Option<&TimedNotification> {
+    /// Any active notification immediately preempts persistent displays (notifications are
+    /// priority-agnostic and ordered purely by latest trigger).
+    fn winning_notification(&self, _cfg: &AppConfig) -> Option<&TimedNotification> {
         let top_mod = self.top_notification_module()?;
-        let top_n = self.notifications.get(&top_mod)?;
-
-        let max_persist_prio = self
-            .eligible_persistent_modules(cfg, 0)
-            .into_iter()
-            .map(|m| cfg.playback(m).priority)
-            .max()
-            .unwrap_or(0);
-
-        if top_n.priority >= max_persist_prio {
-            Some(top_n)
-        } else {
-            None
-        }
+        self.notifications.get(&top_mod)
     }
 
     pub fn needs_animation_timer(&self, cfg: &AppConfig) -> bool {
@@ -891,19 +855,48 @@ mod tests {
         for m in ModuleId::ALL {
             snaps.insert(m, ModuleSnapshot::empty(m));
         }
-        // Only lyrics playing -> shows Lyrics (priority 50)
+        // Persistent tier: Lyrics(90) > Stock(70) > Todo(50)
         snaps.insert(ModuleId::Lyrics, make_snap(ModuleId::Lyrics, "正在播放歌词"));
+        snaps.insert(ModuleId::Stock, make_snap(ModuleId::Stock, "上证 3500"));
+        snaps.insert(ModuleId::Todo, make_snap(ModuleId::Todo, "写周报"));
         engine.sync_snapshots(snaps.clone());
         engine.tick(0.1, &cfg);
         assert_eq!(engine.resolve_frames(&cfg)[0].module, ModuleId::Lyrics);
 
-        // AI task starts (priority 80 > 50) -> AI takes over automatically
-        snaps.insert(ModuleId::AiTasks, make_snap(ModuleId::AiTasks, "思考中..."));
+        // When music stops, Stock(70) shows automatically
+        snaps.insert(ModuleId::Lyrics, ModuleSnapshot::empty(ModuleId::Lyrics));
+        engine.sync_snapshots(snaps.clone());
+        engine.tick(0.1, &cfg);
+        assert_eq!(engine.resolve_frames(&cfg)[0].module, ModuleId::Stock);
+
+        // Resume music -> Lyrics(90) wins again
+        snaps.insert(ModuleId::Lyrics, make_snap(ModuleId::Lyrics, "正在播放歌词"));
         engine.sync_snapshots(snaps);
         engine.tick(0.1, &cfg);
-        assert_eq!(engine.resolve_frames(&cfg)[0].module, ModuleId::AiTasks);
+        assert_eq!(engine.resolve_frames(&cfg)[0].module, ModuleId::Lyrics);
 
-        // WeChat event arrives (priority 95 > 80) -> preempts AI for 2s then resumes AI
+        // Stock alert triggers -> notification immediately preempts Lyrics even while music plays!
+        engine.push_interrupt(
+            InterruptEvent {
+                module: ModuleId::Stock,
+                badge: "异动预警".into(),
+                badge_color: 0xFFD9_2D20,
+                item: DisplayItem {
+                    id: "s1".into(),
+                    spans: vec![TextSpan::primary("腾讯 +2.8%")],
+                    click_process: None,
+                    alert: true,
+                },
+                items: Vec::new(),
+                duration_secs: 4,
+                priority_override: 0,
+                play_sound: false,
+            },
+            &cfg,
+        );
+        assert_eq!(engine.resolve_frames(&cfg)[0].module, ModuleId::Stock);
+
+        // WeChat triggers after Stock -> latest notification takes over immediately (no priority battle)
         engine.push_interrupt(
             InterruptEvent {
                 module: ModuleId::WeChat,
@@ -924,10 +917,15 @@ mod tests {
         );
         assert_eq!(engine.resolve_frames(&cfg)[0].module, ModuleId::WeChat);
 
+        // After 2.4s WeChat expires -> falls back to remaining Stock alert, then after 4s back to Lyrics
         for _ in 0..12 {
             engine.tick(0.2, &cfg);
         }
-        assert_eq!(engine.resolve_frames(&cfg)[0].module, ModuleId::AiTasks);
+        assert_eq!(engine.resolve_frames(&cfg)[0].module, ModuleId::Stock);
+        for _ in 0..12 {
+            engine.tick(0.2, &cfg);
+        }
+        assert_eq!(engine.resolve_frames(&cfg)[0].module, ModuleId::Lyrics);
     }
 
     #[test]
